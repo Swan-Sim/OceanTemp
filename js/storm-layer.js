@@ -240,7 +240,7 @@
     });
 
     el.innerHTML = `<div class="sw-head"><span class="sw-txt">${headParts.join(' &nbsp;|&nbsp; ')}</span><span class="sw-car">▾</span></div><div class="sw-body">${bodyRows.join('')}</div>`;
-    el.style.display = '';
+    el.style.display = 'block';
   }
 
   const alertInFlight = new Map();

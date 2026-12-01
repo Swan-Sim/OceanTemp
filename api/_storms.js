@@ -185,9 +185,23 @@ async function archive(storms) {
   }
 }
 
+// [ADD] 기관 잔류 유령 태풍 차단: 마지막 분석 시각(at)이 36시간 넘게 지난 태풍(예: CWA가 새 태풍 없을 때 직전 태풍을 계속 내려보내는 경우)은 활동 중 목록에서 제외
+const MAX_STORM_AGE = 36 * 3600e3;
+function isFreshStorm(s, now = Date.now()) {
+  if (!s || !s.at) return true;
+  const ts = Date.parse(s.at);
+  return !Number.isFinite(ts) || (now - ts <= MAX_STORM_AGE);
+}
+
 // [CHANGE] 기관별 예보 경로를 따로 담아요: tracks = { jma: [...], kma: [...], nhc: [...] }. 겹치면 확실, 갈라지면 불확실
 async function build() {
-  const [j, k, n, jt, tw, gd] = await Promise.all([jma().catch(() => []), kma().catch(() => []), nhc().catch(() => []), jtwc().catch(() => []), cwa().catch(() => []), gdacs().catch(() => [])]);
+  const { marineSummary } = require('./_marine_alerts');
+  const [j, k, n, jt, tw, gd, marine] = await Promise.all([
+    jma().catch(() => []), kma().catch(() => []), nhc().catch(() => []),
+    jtwc().catch(() => []), cwa().catch(() => []), gdacs().catch(() => []),
+    marineSummary().catch(() => [])
+  ]);
+  const now = Date.now();
   const storms = [];
   const add = (s) => { const x = storms.find(x => near(x, s)); if (!x) { s.tracks = {}; if (s.forecast && s.forecast.length) s.tracks[s.src] = s.forecast; s.agencies = [s.src]; storms.push(s); return; }
     if (s.forecast && s.forecast.length) x.tracks[s.src] = s.forecast; x.agencies.push(s.src);
@@ -195,41 +209,72 @@ async function build() {
     if (x.pressure == null && s.pressure != null) x.pressure = s.pressure; if (x.wind == null && s.wind != null) x.wind = s.wind;
     if (!x.radii.storm && s.radii.storm) x.radii.storm = s.radii.storm; if (!x.radii.gale && s.radii.gale) x.radii.gale = s.radii.gale;
     if (!x.track.length && s.track && s.track.length) x.track = s.track; if (s.alert && !x.alert) x.alert = s.alert; };
-  [...j, ...k, ...n, ...jt, ...tw, ...gd].forEach(add);
+  [...j, ...k, ...n, ...jt, ...tw, ...gd].filter(s => isFreshStorm(s, now)).forEach(add);
   storms.forEach(s => { s.forecast = s.tracks.jma || s.tracks.kma || s.tracks.nhc || s.forecast || [];
     // [ADD] 어느 기관도 예보 경로를 내지 않으면 '예보 종료'(약해졌거나 온대저기압으로 바뀜). JMA 등급 LOW 도 같아요
     //  [FIX] GDACS 에만 있는 태풍(인도양·남반구 등 예보 기관을 아직 안 붙인 해역)은 '종료'가 아니라 '예보 경로 자료 없음'(noTrack)
     const has = Object.values(s.tracks).some(v => v && v.length), gOnly = s.agencies.every(a => a === 'gdacs');
     s.ended = s.cat === 'LOW' || (!has && !gOnly); s.noTrack = !has && gOnly; });
-  // [ADD] GDACS 목록에만 남아 있고 마지막 갱신이 36시간 넘은 건 빼요(소멸된 태풍이 한동안 '현재'로 남아 있던 문제)
-  const now = Date.now(), kept = storms.filter(s => !(s.noTrack && now - (Date.parse(s.at) || now) > 36 * 3600e3));
+  const kept = storms.filter(s => isFreshStorm(s, now));
   kept.forEach(s => { s.slug = slugOf(s); });
   try { await archive(kept); } catch (_) {}
-  return { ok: true, at: now, storms: kept };
+  return { ok: true, at: now, storms: kept, marine: marine || [] };
 }
 module.exports = async function handler(req, res) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  const force = (req.query || {}).force === '1';
+  const q = req.query || {};
+  const force = q.force === '1';
+  // [ADD] 정점별 실시간 해상·연안 기상특보 (/api/storms?svc=alerts&lat=...&lon=...)
+  if (q.svc === 'alerts') {
+    try {
+      const { alertsAt } = require('./_marine_alerts');
+      const out = await alertsAt(q.lat, q.lon);
+      res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
+      return res.status(200).json(out);
+    } catch (e) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).json({ ok: false, alerts: [], error: String(e && e.message || e).slice(0, 160) });
+    }
+  }
   // [ADD] ?debug=kma : 기상청 API허브 원문 앞부분만 보여줘요(열 이름·형식 확인용. 키는 안 나와요)
   // [ADD] ?debug=kmaparse : 기상청 응답을 코드가 어떻게 읽었는지(파싱 결과) 보여줘요
+  // [ADD] ?debug=kmawrn : 기상청 특보현황(wrn_now_data.php) 키 권한·파싱 결과 확인
   // [ADD] ?debug=cwa : 대만 기상서 응답 원문 앞부분(필드 이름 확인용, 키는 안 나와요)
-  if ((req.query || {}).debug === 'cwa') { const key = process.env.CWA_API_KEY; res.setHeader('Cache-Control', 'no-store'); if (!key) return res.status(200).json({ hasKey: false });
+  if (q.debug === 'kmawrn') {
+    res.setHeader('Cache-Control', 'no-store');
+    try { const r = await require('./_marine_alerts').fetchKmaWarningsRaw(); return res.status(200).json({ ok: r.ok, status: r.status, msg: r.msg, count: (r.items || []).length, sample: (r.items || []).slice(0, 5) }); }
+    catch (e) { return res.status(200).json({ error: String(e && e.message || e) }); }
+  }
+  if (q.debug === 'cwa') { const key = process.env.CWA_API_KEY; res.setHeader('Cache-Control', 'no-store'); if (!key) return res.status(200).json({ hasKey: false });
     const c = new AbortController(); const t = setTimeout(() => c.abort(), 10000);
     try { const r = await fetch(`https://opendata.cwa.gov.tw/api/v1/rest/datastore/W-C0034-005?Authorization=${encodeURIComponent(key)}&format=JSON`, { signal: c.signal }); const txt = await r.text(); return res.status(200).json({ hasKey: true, status: r.status, head: txt.slice(0, 4000) }); }
     catch (e) { return res.status(200).json({ hasKey: true, error: String(e && e.message || e) }); } finally { clearTimeout(t); } }
-  if ((req.query || {}).debug === 'cwaparse') { res.setHeader('Cache-Control', 'no-store'); try { const k = await cwa(); return res.status(200).json({ n: k.length, storms: k.map(s => ({ name: s.name, nameZh: s.nameZh, lat: s.lat, lon: s.lon, at: s.at, wind: s.wind, track: s.track.length, forecast: s.forecast.length })) }); } catch (e) { return res.status(200).json({ error: String(e && e.message || e) }); } }
-  if ((req.query || {}).debug === 'kmaparse') { res.setHeader('Cache-Control', 'no-store'); try { const k = await kma(); return res.status(200).json({ n: k.length, storms: k.map(s => ({ name: s.name, nameKo: s.nameKo, num: s.num, lat: s.lat, lon: s.lon, at: s.at, wind: s.wind, track: s.track.length, forecast: s.forecast.length })) }); } catch (e) { return res.status(200).json({ error: String(e && e.message || e) }); } }
-  if ((req.query || {}).debug === 'kma') { const key = process.env.KMA_API_KEY; const tm = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12); res.setHeader('Cache-Control', 'no-store');
+  if (q.debug === 'cwaparse') { res.setHeader('Cache-Control', 'no-store'); try { const k = await cwa(), now = Date.now(); return res.status(200).json({ n: k.length, storms: k.map(s => ({ name: s.name, nameZh: s.nameZh, lat: s.lat, lon: s.lon, at: s.at, fresh: isFreshStorm(s, now), wind: s.wind, track: s.track.length, forecast: s.forecast.length })) }); } catch (e) { return res.status(200).json({ error: String(e && e.message || e) }); } }
+  if (q.debug === 'kmaparse') { res.setHeader('Cache-Control', 'no-store'); try { const k = await kma(); return res.status(200).json({ n: k.length, storms: k.map(s => ({ name: s.name, nameKo: s.nameKo, num: s.num, lat: s.lat, lon: s.lon, at: s.at, wind: s.wind, track: s.track.length, forecast: s.forecast.length })) }); } catch (e) { return res.status(200).json({ error: String(e && e.message || e) }); } }
+  if (q.debug === 'kma') { const key = process.env.KMA_API_KEY; const tm = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12); res.setHeader('Cache-Control', 'no-store');
     if (!key) return res.status(200).json({ hasKey: false });
     const c = new AbortController(); const t = setTimeout(() => c.abort(), 10000);
     try { const r = await fetch(`https://apihub.kma.go.kr/api/typ01/url/typ_now.php?tm=${tm}&mode=1&disp=1&help=1&authKey=${encodeURIComponent(key)}`, { signal: c.signal }); const txt = await r.text(); return res.status(200).json({ hasKey: true, tm, status: r.status, head: txt.slice(0, 3000) }); }
     catch (e) { return res.status(200).json({ hasKey: true, tm, error: String(e && e.message || e) }); } finally { clearTimeout(t); } }
   try {
-    if (!force) { try { const [{ result }] = await redisPipeline([['GET', 'storms:v1']]); if (result) { res.setHeader('Cache-Control', 'public, s-maxage=600, stale-while-revalidate=1800'); return res.status(200).send(result); } } catch (_) {} }
+    if (!force) {
+      try {
+        const [{ result }] = await redisPipeline([['GET', 'storms:v1']]);
+        if (result) {
+          const parsed = JSON.parse(result);
+          const hasStale = Array.isArray(parsed.storms) && parsed.storms.some(s => !isFreshStorm(s));
+          if (!hasStale && Array.isArray(parsed.marine)) {
+            res.setHeader('Cache-Control', 'public, s-maxage=600, stale-while-revalidate=1800');
+            return res.status(200).send(result);
+          }
+        }
+      } catch (_) {}
+    }
     const o = await build(); const body = JSON.stringify(o);
     try { await redisPipeline([['SET', 'storms:v1', body, 'EX', String(TTL)]]); } catch (_) {}
     res.setHeader('Cache-Control', 'public, s-maxage=600, stale-while-revalidate=1800'); return res.status(200).send(body);
-  } catch (e) { res.setHeader('Cache-Control', 'no-store'); return res.status(200).json({ ok: false, storms: [], error: String(e && e.message || e).slice(0, 200) }); }
+  } catch (e) { res.setHeader('Cache-Control', 'no-store'); return res.status(200).json({ ok: false, storms: [], marine: [], error: String(e && e.message || e).slice(0, 200) }); }
 };
 module.exports.build = build;
 module.exports.slugOf = slugOf;
+module.exports.isFreshStorm = isFreshStorm;

@@ -152,8 +152,9 @@ function sstSummary(g, s, trs, t) {
   return { cur, dirs, warm, paths };
 }
 async function loadStorms() {
+  const { build, isFreshStorm } = require('./_storms');
   let cur = { storms: [] }; try { const [{ result }] = await redisPipeline([['GET', 'storms:v1']]); if (result) cur = JSON.parse(result); } catch (_) {}
-  if (!cur.storms || cur.storms.some(s => !s.slug)) { try { const o = await require('./_storms').build(); if (o && o.storms) cur = o; } catch (_) {} }
+  if (!cur.storms || cur.storms.some(s => !s.slug || !isFreshStorm(s))) { try { const o = await build(); if (o && o.storms) cur = o; } catch (_) {} }
   return cur;
 }
 async function loadIndex() { const idx = []; try { const [{ result }] = await redisPipeline([['HGETALL', 'st:idx']]); if (Array.isArray(result)) for (let i = 0; i < result.length; i += 2) { try { idx.push(JSON.parse(result[i + 1])); } catch (_) {} } } catch (_) {} return idx.sort((a, b) => (b.last || 0) - (a.last || 0)); }

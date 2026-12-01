@@ -321,7 +321,7 @@
        - "지금" 칸은 좌우로 넘겨도 가장자리에 붙어 있음(sticky)
        - 높이 축소, 경고 문구 톤 다운
        ===================================================================== */
-    .chart-box { height: 256px; }
+    .chart-box { height: 260px; }
     .tab-bar { background: transparent; border: none; border-bottom: 1px solid var(--accent); border-radius: 0; padding: 0; gap: 0; margin-bottom: 6px; }
     .tab-btn { position: relative; border: 1px solid transparent; border-bottom: none; border-radius: 10px 10px 0 0; padding: 7px 4px; margin-bottom: -1px; box-shadow: none; }
     .tab-btn + .tab-btn::before { content: ''; position: absolute; left: 0; top: 25%; bottom: 25%; width: 1px; background: var(--ui-line); }

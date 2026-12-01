@@ -110,8 +110,9 @@
         btn = L.DomUtil.create('button', 'ly-btn', wrap);
         btn.id = 'btn-layers';
         btn.type = 'button';
-        btn.onclick = () => setOpen(!open);
+        btn.onclick = (e) => { e.stopPropagation(); setOpen(!open); };
         pop.addEventListener('click', (e) => {
+          e.stopPropagation();
           const row = e.target.closest && e.target.closest('[data-ly]');
           if (!row || row.tagName === 'SELECT') return;
           const k = row.dataset.ly;
@@ -158,6 +159,9 @@
   }
   window.addEventListener('otemp:layers', () => { renderBtn(); if (open) renderPop(); });
   document.addEventListener('click', (e) => {
-    if (open && wrap && !wrap.contains(e.target)) setOpen(false);
+    if (!open || !wrap) return;
+    if (e.composedPath && e.composedPath().includes(wrap)) return;
+    if (e.target && (!e.target.isConnected || wrap.contains(e.target))) return;
+    setOpen(false);
   });
 })();

@@ -321,7 +321,7 @@
        - "지금" 칸은 좌우로 넘겨도 가장자리에 붙어 있음(sticky)
        - 높이 축소, 경고 문구 톤 다운
        ===================================================================== */
-    .chart-box { height: 232px; }
+    .chart-box { height: 256px; }
     .tab-bar { background: transparent; border: none; border-bottom: 1px solid var(--accent); border-radius: 0; padding: 0; gap: 0; margin-bottom: 6px; }
     .tab-btn { position: relative; border: 1px solid transparent; border-bottom: none; border-radius: 10px 10px 0 0; padding: 7px 4px; margin-bottom: -1px; box-shadow: none; }
     .tab-btn + .tab-btn::before { content: ''; position: absolute; left: 0; top: 25%; bottom: 25%; width: 1px; background: var(--ui-line); }
@@ -683,3 +683,47 @@ body.log-open #log-down{display:flex}
 
     /* [ADD] 정점 이름 옆 원래(영문) 이름 */
     .st-alt { margin-left: 8px; font-size: 0.78em; font-weight: 500; color: #8A94A6; }
+
+    /* [ADD] 3초 다이빙 요약 바 (수면 장판/거칠기 · 해안 쇄파 · 차폐 너울 · 출처/해상도 배지) */
+    .nt-divebar { display: flex; align-items: center; gap: 4px; margin: 0 0 4px; min-height: 20px; overflow-x: auto; scrollbar-width: none; }
+    .nt-divebar::-webkit-scrollbar { display: none; }
+    .nt-pill { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 1; padding: 3px 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.04); color: #CBD5E1; white-space: nowrap; }
+    .nt-pill b { font-weight: 700; }
+    .nt-pill i { font-style: normal; opacity: 0.78; font-size: 9.5px; padding: 0 3px; border-radius: 4px; background: rgba(148,163,184,0.16); }
+    .nt-pill.lv0 { color: #6EE7B7; border-color: rgba(110,231,183,0.28); background: rgba(16,185,129,0.10); }
+    .nt-pill.lv1 { color: #BAE6FD; border-color: rgba(56,189,248,0.24); background: rgba(56,189,248,0.08); }
+    .nt-pill.lv2 { color: #FDE68A; border-color: rgba(251,191,36,0.38); background: rgba(245,158,11,0.14); }
+    .nt-pill.lv3 { color: #FECACA; border-color: rgba(248,113,113,0.48); background: rgba(239,68,68,0.18); }
+    .nt-pill.sw { color: #94A3B8; }
+    .nt-badge { margin-left: auto; flex: 0 0 auto; font-size: 10px; line-height: 1; padding: 3px 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14); color: #94A3B8; background: rgba(15,23,42,0.75); white-space: nowrap; }
+    .nt-badge.hi { border-color: rgba(56,189,248,0.38); color: #7DD3FC; background: rgba(3,105,161,0.22); }
+    .nt-badge.lo { border-color: rgba(250,204,21,0.3); color: #FDE68A; }
+
+    /* [ADD] 통합 지도 레이어 버튼 + 팝오버 (js/layers-ui.js) */
+    .ly-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+    .ly-btn { display: inline-flex; align-items: center; gap: 5px; height: 32px; padding: 0 11px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.22); background: rgba(7,11,20,0.86); color: #F1F5F9; font-size: 12px; font-weight: 700; cursor: pointer; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); box-shadow: 0 4px 14px rgba(0,0,0,0.45); }
+    .ly-btn.open { border-color: var(--accent, #FFB000); color: #fff; }
+    .ly-btn .ly-dot { font-size: 10.5px; padding: 1px 5px; border-radius: 999px; background: rgba(245,158,11,0.25); color: #FDE68A; border: 1px solid rgba(251,191,36,0.45); }
+    .ly-btn .ly-dot.storm { background: rgba(239,68,68,0.28); color: #FECACA; border-color: rgba(248,113,113,0.55); }
+    .ly-btn .ly-dot.off { opacity: 0.45; }
+    .ly-pop { width: 224px; max-width: 78vw; background: rgba(7,11,20,0.95); border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; padding: 8px; color: #E2E8F0; box-shadow: 0 10px 28px rgba(0,0,0,0.6); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+    .ly-head { font-size: 11px; font-weight: 700; color: #8A94A6; padding: 2px 4px 6px; letter-spacing: 0.02em; }
+    .ly-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 6px; border: 0; border-radius: 8px; background: transparent; color: #E2E8F0; cursor: pointer; text-align: left; }
+    .ly-row:hover { background: rgba(255,255,255,0.06); }
+    .ly-nm { font-size: 12.5px; font-weight: 600; display: flex; flex-direction: column; gap: 1px; }
+    .ly-nm small { font-size: 10.5px; font-weight: 500; color: #7DD3FC; opacity: 0.88; }
+    .ly-sw { flex: 0 0 32px; height: 18px; border-radius: 999px; background: rgba(148,163,184,0.28); position: relative; transition: background .15s; }
+    .ly-sw::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #CBD5E1; transition: transform .15s, background .15s; }
+    .ly-sw.on { background: rgba(56,189,248,0.55); }
+    .ly-sw.on::after { transform: translateX(14px); background: #fff; }
+    .ly-div { height: 1px; background: rgba(255,255,255,0.09); margin: 6px 2px; }
+    .ly-sec { padding: 2px 4px 2px; }
+    .ly-sec-lbl { font-size: 11px; color: #8A94A6; margin-bottom: 5px; font-weight: 600; }
+    .ly-sels { display: flex; flex-direction: column; gap: 5px; }
+    .ly-sel { width: 100%; height: 28px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.16); background: #0B1120; color: #F1F5F9; font-size: 12px; padding: 0 7px; cursor: pointer; }
+    .ly-sel.ly-sub { border-color: rgba(56,189,248,0.4); }
+    .ly-rate { display: flex; align-items: center; gap: 5px; margin-top: 6px; font-size: 11px; color: #94A3B8; }
+    .ly-rate i { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; }
+    .ly-rate.good { color: #86EFAC; } .ly-rate.good i { background: #22C55E; }
+    .ly-rate.ok { color: #FDE68A; } .ly-rate.ok i { background: #FACC15; }
+    .ly-rate.no { color: #FCA5A5; } .ly-rate.no i { background: #EF4444; }

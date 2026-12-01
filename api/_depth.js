@@ -650,8 +650,8 @@ async function warpByShiftField(g, x, y) {
 // [ADD] 지도 타일(웹 메르카토르 줌 13, 한 장 약 4~5km) 단위 수심 격자 - 지도에 이어 붙여 깔기용
 //  타일 경계 밖으로 약 330m 더 받아서(겹침) 앱이 경계에서 잘라 그리면 이음새가 안 보여요. 180일 저장.
 const DTILE_Z = 13, DTILE_PAD = 0.003;
-function tileBox(x, y) {
-  const n = 2 ** DTILE_Z, lon = (v) => v / n * 360 - 180, lat = (v) => Math.atan(Math.sinh(Math.PI * (1 - 2 * v / n))) * 180 / Math.PI;
+function tileBox(x, y, z = DTILE_Z) {
+  const n = 2 ** z, lon = (v) => v / n * 360 - 180, lat = (v) => Math.atan(Math.sinh(Math.PI * (1 - 2 * v / n))) * 180 / Math.PI;
   return { s: lat(y + 1), n: lat(y), w: lon(x), e: lon(x + 1) };
 }
 // [ADD] 원본 수심 격자 저장: 0.1m 정수 → 앞 칸과의 차이 → deflate 압축 → base64. 180일 보관
@@ -668,7 +668,7 @@ function decGrid(m, b64) {
   for (let i = 0; i < a.length; i++) { if (a[i] === NUL) { z[i] = null; continue; } prev += a[i]; z[i] = prev / 10; }
   return { la0: m.la0, lo0: m.lo0, dla: m.dla, dlo: m.dlo, rows: m.rows, cols: m.cols, z };
 }
-// [ADD] 타일 단위 OSM 해안선 세그먼트 캐시 (KHOA/EMODnet 연안 경사 보정·프로필용 — GMRT 호출 없이 가볍게 180일 저장)
+// [ADD] 타일 단위 OSM 해안선 세그먼트 캐시 (KHOA/EMODnet/NOAA 연안 경사 보정·프로필용 — GMRT 호출 없이 가볍게 180일 저장)
 async function coastSegsTile(x, y) {
   const ck = `cseg:v1:${x}_${y}`;
   const unpack = (a) => { const o = []; for (let k = 0; k + 3 < (a || []).length; k += 4) o.push([a[k], a[k + 1], a[k + 2], a[k + 3]]); return o; };
@@ -681,12 +681,12 @@ async function coastSegsTile(x, y) {
   return unpack(flat);
 }
 async function rawSet(x, y, r) {
-  try { const g = r.grid, o = { v: 1, src: r.src, res: r.res, hiFrac: r.hiFrac, nullLand: !!r.nullLand, kp: !!r.kp, hiRes: !!r.hiRes, la0: g.la0, lo0: g.lo0, dla: g.dla, dlo: g.dlo, rows: g.rows, cols: g.cols, z: encGrid(g), at: Date.now() };
+  try { const g = r.grid, o = { v: 1, src: r.src, res: r.res, hiFrac: r.hiFrac, nullLand: !!r.nullLand, kp: !!r.kp, hiRes: !!r.hiRes, bag: !!r.bag, la0: g.la0, lo0: g.lo0, dla: g.dla, dlo: g.dlo, rows: g.rows, cols: g.cols, z: encGrid(g), at: Date.now() };
     await redisPipeline([['SET', RAW_KEY(x, y), JSON.stringify(o), 'EX', String(180 * 86400)]]); } catch (_) {}
 }
 async function rawGet(x, y) {
   try { const [{ result }] = await redisPipeline([['GET', RAW_KEY(x, y)]]); if (!result) return null; const o = JSON.parse(result); if (o.src === 'khoa' && !o.kp) return null; // 쪽이 빠졌을 수 있는 옛 국립해양조사원 원본은 다시 받기
-    return { src: o.src, res: o.res, hiFrac: o.hiFrac, nullLand: o.nullLand, kp: o.kp, hiRes: !!o.hiRes, grid: decGrid(o, o.z), fromRaw: true }; } catch (_) { return null; }
+    return { src: o.src, res: o.res, hiFrac: o.hiFrac, nullLand: o.nullLand, kp: o.kp, hiRes: !!o.hiRes, bag: !!o.bag, grid: decGrid(o, o.z), fromRaw: true }; } catch (_) { return null; }
 }
 async function depthTile(x, y, opt = {}) {
   x = parseInt(x, 10); y = parseInt(y, 10); const n = 2 ** DTILE_Z;
@@ -729,32 +729,33 @@ async function depthTile(x, y, opt = {}) {
         else try { reefFix(g, await reefSegs(x, y)); } catch (_) {}
         g = cropGrid(g, b);
       } catch (e) { coastFixed = false; fixErr = String(e && e.message || e).slice(0, 100); }
-    } else if ((r.src === 'khoa' || r.src === 'emodnet') && !MODE) {
-      // [ADD] 중해상도(KHOA 150m / EMODnet 115m): ~35m 업샘플링 + 연안 0~180m 육지 DEM 경사 보정 + ACA 5m 리프
+    } else if ((r.src === 'khoa' || r.src === 'emodnet' || r.bag) && !MODE) {
+      // [ADD] 중해상도(KHOA 150m / EMODnet 115m) + NOAA 멀티빔(bag): 0~180/240m 연안 사각지대 보간 (멀티빔 실측 픽셀은 100% 보존)
       try {
-        g = C.upsampleGrid(g, 35, 160);
+        if (!r.bag) g = C.upsampleGrid(g, 35, 160);
+        const fast = (p, fb) => r.bag ? Promise.race([p.catch(() => fb), new Promise(res => setTimeout(() => res(fb), 6000))]) : p.catch(() => fb);
         const [segs, dem, tags, aca] = await Promise.all([
-          coastSegsTile(x, y).catch(() => []),
-          C.fetchTerrariumDem(x, y, tileBox, getBuf).catch(() => null),
-          C.fetchCoastTags(x, y, tileBox, redisPipeline, overpass).catch(() => []),
-          C.fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText).catch(() => [])
+          fast(coastSegsTile(x, y), []),
+          fast(C.fetchTerrariumDem(x, y, tileBox, getBuf), null),
+          fast(C.fetchCoastTags(x, y, tileBox, redisPipeline, overpass), []),
+          r.bag ? Promise.resolve([]) : C.fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText).catch(() => [])
         ]);
         if (segs && segs.length) {
           usedSegs = segs;
           const steep = C.computeSegmentSteepness(segs, dem, tags, lat);
-          C.applyCoastalSlope(g, segs, steep, { coarse: false, refineZone: r.src === 'khoa' ? 180 : 140 });
+          C.applyCoastalSlope(g, segs, steep, { coarse: false, refineZone: r.bag ? 240 : r.src === 'khoa' ? 180 : 140 });
         }
-        if (aca && aca.length) C.applyAcaShallow(g, aca);
+        if (aca && aca.length && !r.bag) C.applyAcaShallow(g, aca);
       } catch (_) {}
     }
     if (profs.length) { try { const segs = usedSegs || await coastSegsTile(x, y); applyProfiles(g, profs, segs); } catch (_) { pf = ''; } } // 해안선 실패 → 표시 비워서 다음에 다시
     if (SF.fixes.length && !MODE) applyFixes(g, SF.fixes); // [ADD] 최소 수심 구역(관리자)
-    return { ok: true, x, y, tile: t, pf, src: r.src, srcShort: SRC[r.src].short, res: r.res, nullLand: !!r.nullLand, kp: !!r.kp, hiRes: !!r.hiRes, coarse, raw: coarse && rawC, coastFixed, fixErr, part: part || undefined, shift: shift && shift.moved ? [shift.dx, shift.dy] : null, fromRaw: !!r.fromRaw,
+    return { ok: true, x, y, tile: t, pf, src: r.src, srcShort: SRC[r.src].short, res: r.res, nullLand: !!r.nullLand, kp: !!r.kp, hiRes: !!r.hiRes, bag: !!r.bag, coarse, raw: coarse && rawC, coastFixed, fixErr, part: part || undefined, shift: shift && shift.moved ? [shift.dx, shift.dy] : null, fromRaw: !!r.fromRaw,
       grid: { la0: g.la0, lo0: g.lo0, dla: g.dla, dlo: g.dlo, rows: g.rows, cols: g.cols, z: g.z.map(v => v == null ? null : Math.round(v * 10) / 10) } };
   };
   let raw = opt.noRaw ? null : await rawGet(x, y);
-  // [ADD] 유럽 구 EMODnet 404 폴백(GMRT) 및 구 NOAA 90m 원본은 신형 고해상도(WCS 115m / NOAA 30m)로 업그레이드
-  if (raw && ((raw.src === 'gmrt' && inEmodnet(lat, lon)) || (raw.src === 'noaa' && !raw.hiRes && raw.grid.dla > 0.00055))) raw = null;
+  // [ADD] 구 EMODnet 404 폴백(GMRT), 구 미국 GMRT 폴백(NOAA 1~5m 멀티빔 미적용), 구 NOAA 90m 원본은 신형 고해상도로 자동 업그레이드
+  if (raw && ((raw.src === 'gmrt' && (inEmodnet(lat, lon) || inUsArea(lat, lon))) || (raw.src === 'noaa' && !raw.hiRes && raw.grid.dla > 0.00055))) raw = null;
   if (raw) out = await finish(raw);
   else for (const fn of order) {
     try {
@@ -816,7 +817,104 @@ async function landFor(x, y, t) {
   try { await redisPipeline([['SET', ck, JSON.stringify(out), 'EX', String(180 * 86400)]]); } catch (_) {}
   return out;
 }
-function depthVec(x, y, opt = {}) { return BUDGET.run({ until: Date.now() + (opt.budgetMs || 40000) }, () => depthVec0(x, y, opt)); }
+// [ADD] 고배율 Z=15(~1.1km, 격자 ~7m) 초정밀 수심 타일: NOAA 1~5m 멀티빔/초고해상도 해역 전용
+async function depthVecMicro15(x, y, opt = {}) {
+  x = parseInt(x, 10); y = parseInt(y, 10);
+  const n = 2 ** 15;
+  if (!(x >= 0 && x < n && y >= 0 && y < n)) return null;
+  const ck = `dvec:z15:v1:${x}_${y}`;
+  if (!opt.refresh) {
+    try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) return JSON.parse(result); } catch (_) {}
+  }
+  const t = tileBox(x, y, 15), lat = (t.s + t.n) / 2, lon = (t.w + t.e) / 2;
+  if (!inUsArea(lat, lon)) return { ok: true, z: 15, x, y, tile: t, empty: true, fallbackZ13: true };
+  const pad = 0.0009, b = { s: t.s - pad, n: t.n + pad, w: t.w - pad, e: t.e + pad };
+  const px = x >> 2, py = y >> 2;
+  let r = null;
+  try { r = await C.fromNoaaHiRes(b, getText, getBuf, { micro: true }); } catch (_) {}
+  if (!r || r.coarse || !r.grid || !r.grid.z.some(v => v != null && v < 0)) {
+    const emptyOut = { ok: true, z: 15, x, y, tile: t, empty: true, fallbackZ13: true, at: Date.now() };
+    try { await redisPipeline([['SET', ck, JSON.stringify(emptyOut), 'EX', String(30 * 86400)]]); } catch (_) {}
+    return emptyOut;
+  }
+  const g = r.grid;
+  // 멀티빔 실측은 100% 유지하고 0~10m 연안 사각지대만 부모 Z=13 해안선/DEM으로 정밀 보간
+  const fast5 = (p, fb) => Promise.race([p.catch(() => fb), new Promise(res => setTimeout(() => res(fb), 5000))]);
+  if (r.bag) {
+    try {
+      const [segs, dem, tags] = await Promise.all([
+        fast5(coastSegsTile(px, py), []),
+        fast5(C.fetchTerrariumDem(px, py, tileBox, getBuf), null),
+        fast5(C.fetchCoastTags(px, py, tileBox, redisPipeline, overpass), [])
+      ]);
+      if (segs && segs.length) {
+        const steep = C.computeSegmentSteepness(segs, dem, tags, lat);
+        C.applyCoastalSlope(g, segs, steep, { coarse: false, refineZone: 200 });
+      }
+    } catch (_) {}
+  }
+  const R = g.rows, Col = g.cols, laN = g.la0 + (R - 1) * g.dla, dla = g.dla, dlo = g.dlo;
+  const V = new Float64Array(R * Col);
+  for (let rr = 0; rr < R; rr++) for (let cc = 0; cc < Col; cc++) {
+    const v = g.z[(R - 1 - rr) * Col + cc];
+    V[rr * Col + cc] = -(v == null ? 1 : v);
+  }
+  let landRings = null;
+  try { const lr = await fast5(landFor(px, py, tileBox(px, py)), null); landRings = lr && lr.r; } catch (_) {}
+  if (landRings && landRings.length) {
+    const inRing = (ring, la, lo) => { let c = false; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) { const a = ring[i], b = ring[j]; if ((a[1] > lo) !== (b[1] > lo) && la < (b[0] - a[0]) * (lo - a[1]) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+    landRings.forEach(ring => {
+      let s0 = 90, n0 = -90, w0 = 180, e0 = -180;
+      ring.forEach(p => { s0 = Math.min(s0, p[0]); n0 = Math.max(n0, p[0]); w0 = Math.min(w0, p[1]); e0 = Math.max(e0, p[1]); });
+      if (n0 < t.s - pad || s0 > t.n + pad || e0 < t.w - pad || w0 > t.e + pad) return;
+      const r0 = Math.max(0, Math.floor((laN - n0) / dla) - 1), r1 = Math.min(R - 1, Math.ceil((laN - s0) / dla) + 1);
+      const c0 = Math.max(0, Math.floor((w0 - g.lo0) / dlo) - 1), c1 = Math.min(Col - 1, Math.ceil((e0 - g.lo0) / dlo) + 1);
+      for (let rr = r0; rr <= r1; rr++) for (let cc = c0; cc <= c1; cc++) if (inRing(ring, laN - rr * dla, g.lo0 + cc * dlo)) V[rr * Col + cc] = -3;
+    });
+  }
+  const toLL = (p) => [laN - (p[1] - 0.5) * dla, g.lo0 + (p[0] - 0.5) * dlo];
+  const { contours } = require('./_contours');
+  const maxD = Math.max(...V);
+  const fills = contours().size([Col, R]).thresholds(FILL_T.filter(v => v <= maxD))(Array.from(V)).map(mp => ({
+    d: mp.value,
+    p: mp.coordinates.map(poly => poly.map(ring => thin(clipRing(ring.map(toLL), t), 5e-6)).filter(rg => rg.length >= 3)).filter(poly => poly.length && poly[0].length >= 3)
+  })).filter(f => f.p.length);
+  const lines = {}, lbl = [];
+  const P = (rr, cc) => [laN - rr * dla, g.lo0 + cc * dlo];
+  const keep = (s) => { const la = (s[0][0] + s[1][0]) / 2, lo = (s[0][1] + s[1][1]) / 2; return la >= t.s && la < t.n && lo >= t.w && lo < t.e; };
+  for (const L of [2, 5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 120, 150].filter(v => v <= maxD)) {
+    const lv = L + 0.013, segs = [];
+    for (let rr = 0; rr < R - 1; rr++) for (let cc = 0; cc < Col - 1; cc++) {
+      const v = [V[rr * Col + cc], V[rr * Col + cc + 1], V[(rr + 1) * Col + cc + 1], V[(rr + 1) * Col + cc]];
+      const cn = [[rr, cc], [rr, cc + 1], [rr + 1, cc + 1], [rr + 1, cc]], pts = [];
+      for (let e = 0; e < 4; e++) { const a = v[e], b2 = v[(e + 1) % 4]; if ((a - lv) * (b2 - lv) < 0) { const k = (lv - a) / (b2 - a), p = cn[e], q = cn[(e + 1) % 4]; pts.push(P(p[0] + (q[0] - p[0]) * k, p[1] + (q[1] - p[1]) * k)); } }
+      if (pts.length === 2) { if (keep(pts)) segs.push(pts); } else if (pts.length === 4) [[pts[0], pts[1]], [pts[2], pts[3]]].forEach(s => { if (keep(s)) segs.push(s); });
+    }
+    if (!segs.length) continue;
+    const ln = joinSegs(segs).map(l => thin(l, 5e-6)).filter(l => l.length >= 2);
+    lines[L] = ln;
+    if (L === 10 || L === 20 || L === 30 || L === 40 || L === 60) {
+      let cnt = 0; ln.forEach(l => l.forEach((p, i) => { if (i % 10 === 5 && cnt < 24) { lbl.push([p[0], p[1], L]); cnt++; } }));
+    }
+  }
+  const QX = (lo) => Math.round((lo - t.w) / (t.e - t.w) * 4096), QY = (la) => Math.round((t.n - la) / (t.n - t.s) * 4096);
+  const enc = (pts) => { const o = []; let px0 = 0, py0 = 0; pts.forEach((p, i) => { const x1 = QX(p[1]), y1 = QY(p[0]); if (i && x1 === px0 && y1 === py0) return; o.push(x1 - px0, y1 - py0); px0 = x1; py0 = y1; }); return o; };
+  const out = {
+    ok: true, v: 2, z: 15, x, y, tile: t, src: r.src, srcShort: SRC[r.src].short, res: r.res, hiRes: true, bag: !!r.bag || undefined, cs2: true, bag2: true,
+    F: fills.map(f => [f.d, f.p.map(poly => poly.map(enc))]),
+    Ln: Object.fromEntries(Object.entries(lines).map(([k, ls]) => [k, ls.map(enc).filter(a => a.length >= 4)])),
+    lb: lbl.map(p => [QX(p[1]), QY(p[0]), p[2]]),
+    at: Date.now()
+  };
+  if (landRings && landRings.length) {
+    const ld = landRings.map(rg => thin(clipRing(rg, t), 5e-6)).filter(rg => rg.length >= 3).map(enc).filter(a => a.length >= 6);
+    if (ld.length) out.Ld = ld;
+  }
+  try { await redisPipeline([['SET', ck, JSON.stringify(out), 'EX', String(180 * 86400)]]); } catch (_) {}
+  return out;
+}
+
+function depthVec(x, y, opt = {}) { return BUDGET.run({ until: Date.now() + (opt.budgetMs || 40000) }, () => (opt.z === 15 ? depthVecMicro15(x, y, opt) : depthVec0(x, y, opt))); }
 async function depthVec0(x, y, opt = {}) {
   x = parseInt(x, 10); y = parseInt(y, 10);
   const MODE = opt.mode | 0, rawC = MODE ? MODE === 1 : RAW_COARSE;
@@ -824,8 +922,9 @@ async function depthVec0(x, y, opt = {}) {
   // [ADD] fill=1: 그림은 있는데 원본 격자 저장본이 없으면 한 번 다시 받아 원본을 저장(이후엔 외부 서버 없이 다시 그리기)
   const needRaw = opt.fill ? !(await redisPipeline([['EXISTS', RAW_KEY(x, y)]]).then(r => r[0].result).catch(() => 1)) : false;
   let old = null; // 다시 계산이 실패하면(국립해양조사원 하루 한도 등) 예전 그림이라도 보여주기
-  const curPf = (MODE ? 'm' + MODE : '') + (MODE === 3 ? '' : (await sigFor(tileBox(x, y))).sig) ;
-  if (!needRaw) try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) { const o = JSON.parse(result); const stale = (o.pf || '') !== curPf || (!o.empty && !o.cs2) || (o.src === 'gmrt' && (o.coarse === undefined || (o.coarse && !o.sf12) || rawStale(o, rawC))) || (o.src === 'khoa' && !o.kp) || (!o.d150 && o.Ln && o.Ln['100']) || (!o.empty && !o.ld && !(o.landErr && Date.now() - (o.at || 0) < 600e3)); let stale2 = stale;
+  const tb = tileBox(x, y), tLat = (tb.s + tb.n) / 2, tLon = (tb.w + tb.e) / 2;
+  const curPf = (MODE ? 'm' + MODE : '') + (MODE === 3 ? '' : (await sigFor(tb)).sig) ;
+  if (!needRaw) try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) { const o = JSON.parse(result); const stale = (o.pf || '') !== curPf || (!o.empty && !o.cs2) || (!o.empty && !o.bag2 && o.src === 'gmrt' && inUsArea(tLat, tLon)) || (o.src === 'gmrt' && (o.coarse === undefined || (o.coarse && !o.sf12) || rawStale(o, rawC))) || (o.src === 'khoa' && !o.kp) || (!o.d150 && o.Ln && o.Ln['100']) || (!o.empty && !o.ld && !(o.landErr && Date.now() - (o.at || 0) < 600e3)); let stale2 = stale;
     // [ADD] 2·5m 얕은 등심선 추가 전 저장본: 10m보다 얕은 곳이 있고 원본 격자가 저장돼 있을 때만 다시 그림(외부 서버 다시 안 부르게)
     if (!stale2 && !o.sh5 && o.F && o.F.some(f => f[0] === 1)) { try { const [{ result: ex }] = await redisPipeline([['EXISTS', RAW_KEY(x, y)]]); if (ex) stale2 = true; } catch (_) {} }
     if (!stale2 && (o.coarse && !o.coastFixed || o.tmp) && !o.empty) stale2 = true; // [ADD] 덜 보정된 저장본 → 낡은 것으로 취급(하루 한 번 다시 시도)
@@ -892,7 +991,7 @@ async function depthVec0(x, y, opt = {}) {
     // 좌표를 타일 안 0~4096 정수로 바꾸고 앞 점과의 차이만 적어서 크기를 4~5배 줄임(앱에서 되돌림)
     const QX = (lo) => Math.round((lo - t.w) / (t.e - t.w) * 4096), QY = (la) => Math.round((t.n - la) / (t.n - t.s) * 4096);
     const enc = (pts) => { const o = []; let px = 0, py = 0; pts.forEach((p, i) => { const x1 = QX(p[1]), y1 = QY(p[0]); if (i && x1 === px && y1 === py) return; o.push(x1 - px, y1 - py); px = x1; py = y1; }); return o; };
-    out = { ok: true, v: 2, x, y, tile: t, pf: d.pf || '', src: d.src, srcShort: d.srcShort, res: d.res, coarse: !!d.coarse, raw: !!d.raw || undefined, coastFixed: d.coastFixed, kp: d.kp, hiRes: !!d.hiRes || undefined, fixErr: d.fixErr, shift: d.shift || null, full: true, sf2: true, sf3: true, sf4: true, sf5: true, sf6: true, sf7: true, sf12: true, sh5: true, d150: true, cs2: true, tmp: !!(d.coarse && !d.coastFixed) || undefined,
+    out = { ok: true, v: 2, x, y, tile: t, pf: d.pf || '', src: d.src, srcShort: d.srcShort, res: d.res, coarse: !!d.coarse, raw: !!d.raw || undefined, coastFixed: d.coastFixed, kp: d.kp, hiRes: !!d.hiRes || undefined, bag: !!d.bag || undefined, fixErr: d.fixErr, shift: d.shift || null, full: true, sf2: true, sf3: true, sf4: true, sf5: true, sf6: true, sf7: true, sf12: true, sh5: true, d150: true, cs2: true, bag2: true, tmp: !!(d.coarse && !d.coastFixed) || undefined,
       F: fills.map(f => [f.d, f.p.map(poly => poly.map(enc))]), Ln: Object.fromEntries(Object.entries(lines).map(([k, ls]) => [k, ls.map(enc).filter(a => a.length >= 4)])),
       lb: lbl.map(p => [QX(p[1]), QY(p[0]), p[2]]) };
     // 해안선 그리기용(투명, 흰 선만): 타일 안쪽으로 잘라 저장

@@ -223,10 +223,24 @@
         }
       } catch (_) {}
       if (v && v.height != null) {
-        // 주기(초)는 파고가 0.1m 이상일 때만 - 파도가 없는데 "2초"만 남으면 뜻이 헷갈려요
-        tr('#7dd3fc', ko ? '파도' : 'Waves', v.height.toFixed(1), 'm', `${v.swellPeriod != null && v.height >= 0.1 ? `${Math.round(v.swellPeriod)}${ko ? '초' : 's'}` : ''}`, v.height >= 0.1 ? vdir : null); // 방향은 화살표로만, 파고 0.1m 미만이면 방향·주기 없음
-        const s5 = windDialSurge(v, 5);
-        if (s5 != null) { y += 21; rows += `<text x="${X1}" y="${y}" font-size="12.5" fill="#7dd3fc" font-weight="800">${ko ? '써지' : 'Surge'}↕</text><text x="${X2}" y="${y}" font-size="12" fill="#fff" font-weight="700">${surgeLevel(s5, ko)}</text>`; }
+        const st0 = typeof selectedStation !== 'undefined' ? selectedStation : null;
+        const wp = typeof window.evalWavePhysics === 'function' ? window.evalWavePhysics(v, w && w.speed, st0 && st0._wavePhys) : null;
+        const swP = v.swellPeriod != null ? Math.round(v.swellPeriod) : (v.period != null ? Math.round(v.period) : null);
+        if (wp) {
+          tr(wp.surfaceLv === 0 ? '#6ee7b7' : wp.surfaceLv >= 3 ? '#f87171' : '#7dd3fc', ko ? '수면' : 'Surf', wp.surfaceH.toFixed(1), 'm',
+            swP != null && wp.effSwell >= 0.1 ? `${ko ? '너울' : 'sw'} ${wp.effSwell.toFixed(1)}m·${swP}${ko ? '초' : 's'}` : '', wp.effSwell >= 0.1 ? vdir : null);
+          if (wp.breakH >= 0.8) {
+            const bcol = wp.surfLv >= 3 ? '#f87171' : wp.surfLv >= 2 ? '#fbbf24' : '#cbd5e1';
+            tr(bcol, ko ? '해안' : 'Break', wp.breakH.toFixed(1), 'm', wp.surfLv >= 2 ? `(${ko ? '세트' : 'set'} ~${wp.setH.toFixed(1)}m)` : '');
+          }
+          const s5 = windDialSurge({ height: wp.effSwell, period: v.period, swellPeriod: v.swellPeriod }, 5);
+          if (s5 != null) { y += 21; rows += `<text x="${X1}" y="${y}" font-size="12.5" fill="#7dd3fc" font-weight="800">${ko ? '써지' : 'Surge'}↕</text><text x="${X2}" y="${y}" font-size="12" fill="#fff" font-weight="700">${surgeLevel(s5, ko)}</text>`; }
+        } else {
+          // 주기(초)는 파고가 0.1m 이상일 때만 - 파도가 없는데 "2초"만 남으면 뜻이 헷갈려요
+          tr('#7dd3fc', ko ? '파도' : 'Waves', v.height.toFixed(1), 'm', `${v.swellPeriod != null && v.height >= 0.1 ? `${Math.round(v.swellPeriod)}${ko ? '초' : 's'}` : ''}`, v.height >= 0.1 ? vdir : null);
+          const s5 = windDialSurge(v, 5);
+          if (s5 != null) { y += 21; rows += `<text x="${X1}" y="${y}" font-size="12.5" fill="#7dd3fc" font-weight="800">${ko ? '써지' : 'Surge'}↕</text><text x="${X2}" y="${y}" font-size="12" fill="#fff" font-weight="700">${surgeLevel(s5, ko)}</text>`; }
+        }
       }
       if (vis) tr('#7dd3fc', ko ? '시야' : 'Vis', fv(vis.vis), 'm', vis.lo != null ? `${fv(vis.lo)}–${fv(vis.hi)} m` : '');
       let labels = '';

@@ -48,16 +48,24 @@
         const z = leafletMap.getZoom(), show = on && z >= SHOP_MIN_ZOOM, has = leafletMap.hasLayer(group);
         if (show && !has) group.addTo(leafletMap); else if (!show && has) leafletMap.removeLayer(group);
         if (poolGroup) { const ps = on && z >= POOL_MIN_ZOOM, ph = leafletMap.hasLayer(poolGroup); if (ps && !ph) poolGroup.addTo(leafletMap); else if (!ps && ph) leafletMap.removeLayer(poolGroup); }
-        if (btn) { btn.style.display = (z >= SHOP_MIN_ZOOM || (poolGroup && poolGroup.getLayers().length)) && Object.keys(window.__shopMarkers).length ? '' : 'none'; btn.classList.toggle('on', on); btn.textContent = (t.shopLayer || '샵') + (on ? ' ON' : ' OFF'); }
+        if (btn) { btn.style.display = (!window.__unifiedLayers && (z >= SHOP_MIN_ZOOM || (poolGroup && poolGroup.getLayers().length)) && Object.keys(window.__shopMarkers).length) ? '' : 'none'; btn.classList.toggle('on', on); btn.textContent = (t.shopLayer || '샵') + (on ? ' ON' : ' OFF'); }
         if (window.layoutStationLabels) window.layoutStationLabels();
       }
+      window.toggleShopLayer = function (forceVal) {
+        on = typeof forceVal === 'boolean' ? forceVal : !on;
+        try { localStorage.setItem('otemp.shopLayer', on ? '1' : '0'); } catch (_) {}
+        sync();
+        try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
+        return on;
+      };
+      window.isShopLayerOn = function () { return !!on; };
       const f = window.showDetailMap;
       if (typeof f === 'function') window.showDetailMap = function () {
         const r = f.apply(this, arguments);
         try {
           if (leafletMap && !btn) {
             const Ctl = L.Control.extend({ onAdd() { const d = L.DomUtil.create('button', 'depth-btn shop-btn-tg'); d.type = 'button'; L.DomEvent.disableClickPropagation(d);
-              d.onclick = () => { on = !on; try { localStorage.setItem('otemp.shopLayer', on ? '1' : '0'); } catch (_) {} sync(); }; btn = d; return d; } });
+              d.onclick = () => { window.toggleShopLayer(); }; btn = d; return d; } });
             new Ctl({ position: 'bottomright' }).addTo(leafletMap);
             leafletMap.on('zoomend', sync);
             // [ADD] 주인이 없는 샵 팝업의 "소유권 주장" → 로그인 회원이 관리자에게 요청(js/account.js)

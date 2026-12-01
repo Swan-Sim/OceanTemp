@@ -312,6 +312,19 @@
       if (h >= WAVE_WARN_M) return 'background:rgba(239,68,68,0.18);color:#EF4444;font-weight:700;';
       return 'color:#CBD5E1;font-weight:600;';
     }
+    // [ADD] 수면 거칠기(풍랑·찹) & 해안 쇄파고(천수 변형) 색상 구분
+    function surfaceCellStyle(h) {
+      if (h >= 1.3) return 'background:rgba(239,68,68,0.18);color:#F87171;font-weight:700;';
+      if (h >= 0.75) return 'color:#FBBF24;font-weight:600;';
+      if (h < 0.35) return 'color:#6EE7B7;font-weight:600;';
+      return 'color:#CBD5E1;font-weight:600;';
+    }
+    function shoreCellStyle(h) {
+      if (h >= 2.4) return 'background:rgba(239,68,68,0.18);color:#F87171;font-weight:700;';
+      if (h >= 1.5) return 'background:rgba(245,158,11,0.14);color:#FBBF24;font-weight:700;';
+      if (h < 0.8) return 'color:#94A3B8;font-weight:500;';
+      return 'color:#CBD5E1;font-weight:600;';
+    }
 
     // 풍향(바람이 불어오는 방향, 0°=북)을 8방위 글자로
     function compass8(deg) {
@@ -328,7 +341,7 @@
       if (near && Math.abs(near.x - x) <= 2 * 60 * 1000) return near;
       if (!a || !b || a === b || b.x - a.x > 4 * 3600 * 1000) return near;
       const f = (x - a.x) / (b.x - a.x), o = Object.assign({}, f < 0.5 ? a : b, { x, obs: false });
-      ['y', 'speed', 'gust', 'height', 'swellPeriod'].forEach(k => { if (typeof a[k] === 'number' && typeof b[k] === 'number') o[k] = a[k] + (b[k] - a[k]) * f; });
+      ['y', 'speed', 'gust', 'height', 'swell', 'windWave', 'swellPeriod', 'windWavePeriod', 'period'].forEach(k => { if (typeof a[k] === 'number' && typeof b[k] === 'number') o[k] = a[k] + (b[k] - a[k]) * f; });
       return o;
     }
     function nearestByX(arr, x) {
@@ -566,7 +579,15 @@
       if (!show || !selectedStation) return;
       const st = selectedStation, live = st._liveCache;
       let status;
-      if (activeMode === 'depth') status = `<span class="nt-est">${t.statusEst}</span>`;
+      if (activeMode === 'depth') {
+        const hy = st._hy && st._hy.ok ? st._hy : null;
+        if (hy) {
+          const anc = hy._anchored ? (lang === 'ko' ? '표층실측보정 · ' : lang === 'ja' ? '表層実測補正 · ' : 'Obs-anchored · ') : '';
+          status = statusHTML('HYCOM 3D', t.hycomSrc(hy.time, hy.grid.km), `${anc}HYCOM 3D`, st);
+        } else {
+          status = `<span class="nt-est">${st._hyBusy ? t.nowLoadingShort : t.statusEst}</span>`;
+        }
+      }
       else if (live && live.obsSource) status = statusHTML(t.statusObs, t.liveDataObs(obsSourceText([live.obsSource])), srcShort([live.obsSource]), st);
       else if (live) status = statusHTML(t.statusLive, t.liveDataOn, 'Open-Meteo', st);
       else status = `<span class="nt-est">${st._liveState === 'loading' ? t.nowLoadingShort : t.statusEst}</span>`;
@@ -609,19 +630,20 @@
       const hhmm = (ms) => { const dt = new Date(ms); return String(dt.getUTCHours()).padStart(2, '0') + ':' + String(dt.getUTCMinutes()).padStart(2, '0'); };
       const tempVal = (c) => tempUnit === 'F' ? cToF(c).toFixed(0) : c.toFixed(1);
 
+      const fine = NOW_STEP_H < 1; // 30분·10분: 칸마다 조위(m) 숫자 줄을 더해서 만조·간조 전후 물 높이 변화를 바로 보게
       // 조석 곡선 (이 정점 범위에 맞춰 그리고, 정확한 높이는 ▲▼ 숫자로 표시)
-      const TH = 50;
+      const TH = fine ? 38 : 46;
       const tideIn = d.tide.filter(p => p.x >= cols[0] - HOUR && p.x <= cols[cols.length - 1] + HOUR);
       let tideSvg = '';
       if (tideIn.length > 1) {
         const tMin = Math.min(...tideIn.map(p => p.y)), tMax = Math.max(...tideIn.map(p => p.y));
-        const yp = (y) => 12 + (1 - (y - tMin) / ((tMax - tMin) || 1)) * (TH - 26);
+        const yp = (y) => 11 + (1 - (y - tMin) / ((tMax - tMin) || 1)) * (TH - 23);
         const line = tideIn.map((p, i) => (i ? 'L' : 'M') + xp(p.x).toFixed(1) + ',' + yp(p.y).toFixed(1)).join(' ');
         const area = `${line} L${xp(tideIn[tideIn.length - 1].x).toFixed(1)},${TH} L${xp(tideIn[0].x).toFixed(1)},${TH} Z`;
         const marks = d.extremes.filter(e => e.x >= cols[0] && e.x <= cols[cols.length - 1]).map(e => {
           const up = e.type === 'high';
           const x = Math.max(42, Math.min(W - 42, xp(e.x))); // 양 끝에서 글자가 잘리지 않게(글자를 키워서 여유도 늘림)
-          return `<text class="tl-mark" x="${x.toFixed(1)}" y="${(up ? yp(e.y) - 4 : yp(e.y) + 12).toFixed(1)}" fill="${up ? '#E0F2FE' : '#A5C4DC'}" font-size="11" font-weight="600" text-anchor="middle">${up ? '▲' : '▼'}${hhmm(e.x)} ${e.y.toFixed(1)}m</text>`;
+          return `<text class="tl-mark" x="${x.toFixed(1)}" y="${(up ? yp(e.y) - 3 : yp(e.y) + 11).toFixed(1)}" fill="${up ? '#E0F2FE' : '#A5C4DC'}" font-size="11" font-weight="600" text-anchor="middle">${up ? '▲' : '▼'}${hhmm(e.x)} ${e.y.toFixed(1)}m</text>`;
         }).join('');
         // [FIX] "모바일에서 조석 곡선이 너무 얇아 안 보임" - 선을 굵게, 아래 채움을 진하게, 글자를 크고 밝게(굵기는 CSS에서 화면 크기별로)
         // 하루 경계(0시)에 옅은 세로선을 그어 위 칸들과 이어져 보이게
@@ -629,13 +651,22 @@
         tideSvg = `<svg width="${W}" height="${TH}" style="display:block">${dayLines}<path d="${area}" fill="rgba(56,189,248,0.20)"/><path class="tl-line" d="${line}" fill="none" stroke="#38BDF8" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>${marks}</svg>`;
       }
 
+      // [ADD] 파고 3요소 분리(수면 거칠기 · 해안 쇄파고 · 지형차폐 너울) + 3초 다이빙 요약 바 다국어 라벨
+      const WP_TX = {
+        ko: { rSurf: '수면 m', rShore: '해안 m', rSwell: '너울', sLv: ['수면 장판', '잔물결', '물결', '수면 거침'], bLv: ['해안 잔잔', '해안 파도', '쇄파 주의', '쇄파 위험'], sw: '너울', sh: '차폐', obs: '실측', mdl: '광역모델', est: '추정', multibeam: '멀티빔', surfTip: (wp, wv) => `수면 체감 ${wp.surfaceH.toFixed(1)}m (풍랑 ${wp.effChop.toFixed(1)}m · 차폐너울 ${wp.effSwell.toFixed(1)}m / 외해 유의파고 ${wv.height.toFixed(1)}m)`, shoreTip: (wp) => `해안 쇄파 ${wp.breakH.toFixed(1)}m (세트파 최대 ${wp.setH.toFixed(1)}m) · 수심 약 ${wp.shoalDepthM}m 이하(L0/2)부터 천수 증폭` },
+        en: { rSurf: 'Surf m', rShore: 'Break m', rSwell: 'Swell', sLv: ['Glassy', 'Light chop', 'Choppy', 'Rough'], bLv: ['Calm shore', 'Shore surf', 'Break caution', 'Heavy break'], sw: 'Swell', sh: 'sheltered', obs: 'Obs', mdl: 'Model', est: 'Est.', multibeam: 'multibeam', surfTip: (wp, wv) => `Surface feel ${wp.surfaceH.toFixed(1)}m (chop ${wp.effChop.toFixed(1)}m · sheltered swell ${wp.effSwell.toFixed(1)}m / offshore Hs ${wv.height.toFixed(1)}m)`, shoreTip: (wp) => `Shorebreak ${wp.breakH.toFixed(1)}m (sets ${wp.setH.toFixed(1)}m) · shoaling begins at depth < ~${wp.shoalDepthM}m (L0/2)` },
+        ja: { rSurf: '海面 m', rShore: '砕波 m', rSwell: 'うねり', sLv: ['ベタ凪', 'さざ波', '波あり', '荒れ'], bLv: ['岸穏やか', '岸波', '砕波注意', '砕波危険'], sw: 'うねり', sh: '遮蔽', obs: '実測', mdl: '広域モデル', est: '推定', multibeam: 'マルチビーム', surfTip: (wp, wv) => `海面体感 ${wp.surfaceH.toFixed(1)}m（風波 ${wp.effChop.toFixed(1)}m・遮蔽うねり ${wp.effSwell.toFixed(1)}m／沖合Hs ${wv.height.toFixed(1)}m）`, shoreTip: (wp) => `岸砕波 ${wp.breakH.toFixed(1)}m（セット最大 ${wp.setH.toFixed(1)}m）・水深約${wp.shoalDepthM}m以浅(L0/2)で浅水増幅` },
+        es: { rSurf: 'Sup. m', rShore: 'Romp. m', rSwell: 'Fondo', sLv: ['Plato', 'Picada leve', 'Picada', 'Fuerte'], bLv: ['Orilla calma', 'Oleaje orilla', 'Romp. alerta', 'Romp. peligro'], sw: 'Fondo', sh: 'abrigo', obs: 'Obs.', mdl: 'Modelo', est: 'Est.', multibeam: 'multihaz', surfTip: (wp, wv) => `Superficie ${wp.surfaceH.toFixed(1)}m (viento ${wp.effChop.toFixed(1)}m · fondo ${wp.effSwell.toFixed(1)}m / mar abierto ${wv.height.toFixed(1)}m)`, shoreTip: (wp) => `Rompiente ${wp.breakH.toFixed(1)}m (series ${wp.setH.toFixed(1)}m) · peralte desde fondo < ~${wp.shoalDepthM}m (L0/2)` },
+        zh: { rSurf: '海面 m', rShore: '碎浪 m', rSwell: '湧浪', sLv: ['平靜無浪', '微浪', '有浪', '風浪大'], bLv: ['岸邊平靜', '岸浪', '碎浪注意', '碎浪危險'], sw: '湧浪', sh: '遮蔽', obs: '實測', mdl: '模式', est: '推估', multibeam: '多波束', surfTip: (wp, wv) => `海面體感 ${wp.surfaceH.toFixed(1)}m（風浪 ${wp.effChop.toFixed(1)}m・遮蔽湧浪 ${wp.effSwell.toFixed(1)}m／外海Hs ${wv.height.toFixed(1)}m）`, shoreTip: (wp) => `岸邊碎浪 ${wp.breakH.toFixed(1)}m（大組浪 ${wp.setH.toFixed(1)}m）・水深約${wp.shoalDepthM}m以淺(L0/2)開始淺化` }
+      }[lang] || { rSurf: 'Surf m', rShore: 'Break m', rSwell: 'Swell', sLv: ['Glassy', 'Light chop', 'Choppy', 'Rough'], bLv: ['Calm shore', 'Shore surf', 'Break caution', 'Heavy break'], sw: 'Swell', sh: 'sheltered', obs: 'Obs', mdl: 'Model', est: 'Est.', multibeam: 'multibeam', surfTip: (wp, wv) => `Surface ${wp.surfaceH.toFixed(1)}m / offshore ${wv.height.toFixed(1)}m`, shoreTip: (wp) => `Shorebreak ${wp.breakH.toFixed(1)}~${wp.setH.toFixed(1)}m (d<${wp.shoalDepthM}m)` };
+
       // [CHANGE] "지금" 칸은 좌우로 넘겨도 화면 밖으로 안 나가고 가장자리에 붙어
       // 있어요(sticky). 그 칸 맨 위(날짜 줄)에 "Now"를 표시합니다.
       const nowCol = Math.max(0, Math.min(cols.length - 1, Math.floor((d.nowLocalMs - cols[0] + STEP / 2) / STEP)));
       let colIdx = 0;
-      const cell = (html, style) => `<div class="nt-cell${colIdx === nowCol ? ' nt-nowcell' : ''}" style="${style || ''}">${html}</div>`;
-      const rows = { date: '', time: '', temp: '', wind: '', dir: '', gust: '', wave: '', swell: '', tideh: '' };
-      const fine = NOW_STEP_H < 1; // 30분·10분: 칸마다 조위(m) 숫자 줄을 더해서 만조·간조 전후 물 높이 변화를 바로 보게
+      const cell = (html, style, title) => `<div class="nt-cell${colIdx === nowCol ? ' nt-nowcell' : ''}"${style ? ` style="${style}"` : ''}${title ? ` title="${String(title).replace(/"/g, '&quot;')}"` : ''}>${html}</div>`;
+      const rows = { date: '', time: '', temp: '', wind: '', dir: '', gust: '', surf: '', shore: '', swell: '', tideh: '' };
+      const colPhys = new Array(cols.length);
       let lastDay = null;
       cols.forEach((x, i) => {
         colIdx = i;
@@ -656,17 +687,33 @@
         rows.gust += cell(w && w.gust != null ? Math.round(w.gust) : '', 'color:#5B6474;');
 
         const wv = valueAtX(d.waves, x);
-        rows.wave += cell(wv ? (wv.obs ? `<span class="nt-obs">${wv.height.toFixed(1)}</span>` : wv.height.toFixed(1)) : '–', wv ? waveCellStyle(wv.height) : 'color:#4B5565;');
-        rows.swell += cell(wv && wv.swellPeriod != null ? Math.round(wv.swellPeriod) + t.sec : '', 'color:#5B6474;');
-        if (fine) { const th = typeof interpAt === 'function' ? interpAt(d.tide, x) : null; rows.tideh += cell(th != null ? th.toFixed(2) : '', 'color:#7DD3FC;font-size:11.5px;'); }
+        const wp = (wv && typeof window.evalWavePhysics === 'function') ? window.evalWavePhysics(wv, w && w.speed, st._wavePhys) : null;
+        colPhys[i] = { wv, w, wp };
+        const sH = wp ? wp.surfaceH : (wv ? wv.height : null);
+        rows.surf += cell(
+          sH != null ? (wv && wv.obs ? `<span class="nt-obs">${sH.toFixed(1)}</span>` : sH.toFixed(1)) : '–',
+          sH != null ? surfaceCellStyle(sH) : 'color:#4B5565;',
+          wp ? WP_TX.surfTip(wp, wv) : ''
+        );
+        rows.shore += cell(
+          wp ? wp.breakH.toFixed(1) : '–',
+          wp ? shoreCellStyle(wp.breakH) : 'color:#4B5565;',
+          wp ? WP_TX.shoreTip(wp) : ''
+        );
+        const swP = wv && (wv.swellPeriod != null ? wv.swellPeriod : wv.period);
+        const swTxt = wp && swP != null
+          ? (wp.effSwell >= 0.1 ? `${wp.effSwell.toFixed(1)}·${Math.round(swP)}` : `${Math.round(swP)}${t.sec}`)
+          : (swP != null ? Math.round(swP) + t.sec : '');
+        rows.swell += cell(swTxt, `color:${wp && wp.sheltered ? '#64748b' : '#7a8699'};font-size:10px;`, wp ? `${WP_TX.sw} ${wp.effSwell.toFixed(1)}m @ ${swP ? Math.round(swP) + 's' : '–'}${wp.sheltered ? ` (${WP_TX.sh} ${Math.round((1 - wp.exposure) * 100)}%)` : ''}` : '');
+        if (fine) { const th = typeof interpAt === 'function' ? interpAt(d.tide, x) : null; rows.tideh += cell(th != null ? th.toFixed(2) : '', 'color:#7DD3FC;font-size:11px;'); }
       });
 
       const ROWS = [
-        ['date', '', 18], ['time', '', 14],
-        ['temp', `${t.rowTemp} °${tempUnit}`, 22], ['wind', t.rowWind, 20], ['dir', t.rowDir, 16], ['gust', t.gust, 14],
-        ['wave', t.rowWave, 20], ['swell', t.rowSwell, 14]
+        ['date', '', 16], ['time', '', 13],
+        ['temp', `${t.rowTemp} °${tempUnit}`, 20], ['wind', t.rowWind, 18], ['dir', t.rowDir, 15], ['gust', t.gust, 13],
+        ['surf', WP_TX.rSurf, 18], ['shore', WP_TX.rShore, 18], ['swell', WP_TX.rSwell, 15]
       ];
-      if (fine) ROWS.push(['tideh', lang === 'ko' ? '조위 m' : lang === 'ja' ? '潮位 m' : 'Tide m', 16]);
+      if (fine) ROWS.push(['tideh', lang === 'ko' ? '조위 m' : lang === 'ja' ? '潮位 m' : 'Tide m', 15]);
       const labelCol = `<div class="nt-labels">` +
         ROWS.map(([, l, h]) => `<div style="height:${h}px">${l}</div>`).join('') +
         `<div style="height:${TH}px">${t.rowTide}</div></div>`;
@@ -683,6 +730,25 @@
         ROWS.map(([k, , h]) => `<div class="nt-row" style="height:${h}px">${rows[k]}</div>`).join('') +
         tideRow + `</div>`;
 
+      // [ADD] 3초 다이빙 요약 바: 수면 체감(장판/잔물결/거침) + 해안 쇄파(천수 변형) + 지형 차폐 너울 + 정직한 출처·해상도 배지
+      const diveBarHTML = (idx) => {
+        const cp = colPhys[idx] || colPhys[nowCol], wp = cp && cp.wp, wv = cp && cp.wv;
+        const dm = (st.coords && typeof window.getDepthMetaAt === 'function') ? window.getDepthMetaAt(st.coords[1], st.coords[0]) : null;
+        const badgeParts = [];
+        badgeParts.push(d.isEstimate ? WP_TX.est : (hasObs ? WP_TX.obs : WP_TX.mdl));
+        if (st._wavePhys && st._wavePhys.ok) badgeParts.push(WP_TX.sh);
+        if (dm) badgeParts.push(dm.bag ? `NOAA ${dm.res || 8}m` : dm.src === 'khoa' ? 'KHOA' : dm.src === 'emodnet' ? 'EMODnet' : dm.coarse ? (lang === 'ko' ? '광역수심' : 'Coarse') : `${(dm.src || '').toUpperCase()} ${dm.res || ''}m`.trim());
+        const badgeCls = (!d.isEstimate && (hasObs || (dm && dm.bag))) ? ' hi' : d.isEstimate ? ' lo' : '';
+        const badgeHtml = `<span class="nt-badge${badgeCls}">${badgeParts.join('·')}</span>`;
+        if (!wp) return `<span class="nt-pill lv0">${WP_TX.rSurf} –</span>${badgeHtml}`;
+        const swP = wv && (wv.swellPeriod != null ? Math.round(wv.swellPeriod) : wv.period != null ? Math.round(wv.period) : null);
+        const shoreVal = wp.surfLv >= 2 ? `${wp.breakH.toFixed(1)}~${wp.setH.toFixed(1)}m` : `${wp.breakH.toFixed(1)}m`;
+        return `<span class="nt-pill lv${wp.surfaceLv}" title="${WP_TX.surfTip(wp, wv).replace(/"/g, '&quot;')}">${WP_TX.sLv[wp.surfaceLv]} <b>${wp.surfaceH.toFixed(1)}m</b></span>` +
+          `<span class="nt-pill lv${wp.surfLv}" title="${WP_TX.shoreTip(wp).replace(/"/g, '&quot;')}">${WP_TX.bLv[wp.surfLv]} <b>${shoreVal}</b></span>` +
+          `<span class="nt-pill sw">${WP_TX.sw} ${wp.effSwell.toFixed(1)}m${swP ? `·${swP}${t.sec}` : ''}${wp.sheltered ? ` <i>${WP_TX.sh}</i>` : ''}</span>` +
+          badgeHtml;
+      };
+
       // [ADD] "스크롤로 전날·다음 날로" - 좌우 스크롤 + ◀ ▶ 버튼(하루씩) +
       // 마우스 휠(세로 휠을 가로 이동으로)
       // [CHANGE] 첨부 디자인 반영 - 정점명 옆에 Live, 전날/다음날은 표 양옆 화살표
@@ -691,6 +757,7 @@
         NOW_STEPS.map(m => `<option value="${m}"${m === Math.round(NOW_STEP_H * 60) ? ' selected' : ''}>${stepLbl(m)}</option>`).join('') + `</select>`;
       box.innerHTML = `<div class="nt-head">${titleTag(st, 'nt-title')}` +
           `<span class="nt-status">${visGaugeHTML(st)}${status}${stepSel}</span></div>` +
+        `<div class="nt-divebar">${diveBarHTML(nowCol)}</div>` +
         `<div class="nt-frame">` +
           `<button class="nt-arrow" data-dir="-1" aria-label="${t.prevDay}">${CHEVRON_SVG(-1)}</button>` +
           `<div class="nt-scroll"><div class="nt-inner">${labelCol}${grid}</div></div>` +
@@ -698,6 +765,7 @@
         `</div>` +
         `<div class="nt-note">${d._obs && d._obs.sources.length ? t.obsNote(obsSourceText(d._obs.sources), d._tidePred === 'jma' ? t.tideJmaShort : !!d._tidePred)
           : d._tideJma ? t.tideJma(d._tideJma.name, d._tideJma.dist) : t.tideNote}</div>`;
+      const diveBarEl = box.querySelector('.nt-divebar');
       const sc = box.querySelector('.nt-scroll');
       const toNow = () => Math.max(0, nowX - (sc.clientWidth - 58) / 2);
       // [FIX] "한국 정점은 열면 Now가 화면 시작과 안 맞음" - 실측 자료가 늦게 와서 표를 다시 그릴 때, 처음 그릴 때의 잘못된 위치
@@ -735,6 +803,7 @@
       //  선택된 칸은 초록 테두리로 표시
       const gridEl = box.querySelector('.nt-grid');
       const selEl = document.createElement('div'); selEl.className = 'nt-sel'; selEl.style.width = COLW + 'px'; if (gridEl) gridEl.appendChild(selEl);
+      let lastBarIdx = nowCol;
       const dialSync = () => {
         // [FIX] "지금" 위치를 기준으로 계산(처음 열면 반드시 지금 칸) - 표가 지금 칸을 가운데 둔 위치(toNow)에서 몇 칸 밀었는지로 정해요
         const view = sc.clientWidth - 58, maxLeft = Math.max(0, sc.scrollWidth - sc.clientWidth), s = sc.scrollLeft, s0 = toNow();
@@ -746,6 +815,7 @@
         const idx = Math.max(0, Math.min(cols.length - 1, Math.round(k)));
         selEl.style.left = (idx * COLW) + 'px'; box._viewX = cols[idx];
         selEl.classList.toggle('is-now', idx === nowCol);
+        if (diveBarEl && idx !== lastBarIdx) { lastBarIdx = idx; diveBarEl.innerHTML = diveBarHTML(idx); }
         if (typeof windDialSetTime === 'function') windDialSetTime(cols[idx]);
       };
       sc.addEventListener('scroll', () => { box._lastScroll = sc.scrollLeft; dialSync(); }, { passive: true });
@@ -971,20 +1041,31 @@
       } else {
         const dep = selectedStation._depth; // 수심 자료(js/shops.js가 받아 둠)
         const st0 = selectedStation, hy = st0._hy && st0._hy.ok ? st0._hy : null;
-        // [ADD] 실제 수심별 수온(HYCOM 해양 모델, /api/hycom): 받아지면 공식 추정 대신 이걸 그려요. 처음 한 번만 받고 끝나면 다시 그림
+        // [ADD] 실제 수심별 수온(HYCOM 3D 해양 모델, /api/hycom): 받아지면 공식 추정 대신 이걸 그려요. 표층은 정점 실측 수온에 부드럽게 앵커링
         if (!st0._hy && !st0._hyBusy && st0.coords) { st0._hyBusy = true;
-          fetch(`/api/hycom?lat=${st0.coords[1]}&lon=${st0.coords[0]}`).then(r => r.json()).catch(() => ({ ok: false })).then(j => { st0._hy = j; st0._hyBusy = false; if (activeMode === 'depth' && selectedStation === st0 && j && j.ok) updateChart(); }); }
-        let data;
+          fetch(`/api/hycom?lat=${st0.coords[1]}&lon=${st0.coords[0]}`).then(r => r.json()).catch(() => ({ ok: false })).then(j => { st0._hy = j; st0._hyBusy = false; if (activeMode === 'depth' && selectedStation === st0) updateChart(); }); }
+        let data, anchorBias = 0;
         if (hy) { // 이 정점 근처 최대 수심(알면)까지만, 모르면 100m까지(연안 다이빙 범위)
           const lim = Math.max(30, Math.min(300, dep && dep.max1k ? dep.max1k + 10 : 100)), idx = hy.depths.map((d, i) => i).filter(i => hy.depths[i] <= lim && hy.temps[i] != null);
-          data = { depths: idx.map(i => hy.depths[i]), profile: idx.map(i => hy.temps[i]) };
+          const surf0 = hy.temps[0];
+          const rawBias = (Number.isFinite(st0.curTemp) && surf0 != null) ? (st0.curTemp - surf0) : 0;
+          anchorBias = Math.abs(rawBias) <= 5 ? rawBias : 0; // 5°C 이내 편차만 부드럽게 보정(센서 이상 방어)
+          hy._anchored = Math.abs(anchorBias) >= 0.15;
+          hy._bias = +anchorBias.toFixed(1);
+          const depths = idx.map(i => hy.depths[i]);
+          const profile = idx.map(i => +(hy.temps[i] + anchorBias * Math.exp(-hy.depths[i] / 40)).toFixed(2));
+          data = { depths, profile };
+          renderModeHead(true);
         } else data = getDepthProfile(selectedStation.curTemp, selectedStation.isBeach, dep && dep.max1k);
         // [ADD] 수온약층 표시: HYCOM이면 실제 계산한 위·아래 경계(기울기 0.08°C/m 이상일 때만), 못 받았으면 표층 20°C 이상일 때 30m부터를 모델 추정으로.
         //  ("수온약층"과 "클로로필 최대층(SCM)"은 같은 층이 아니라서 이름은 수온약층만 써요)
         let scm = null;
         if (hy) {
           if (hy.tc) { const near = (d) => data.depths.reduce((m, x, i) => Math.abs(x - d) < Math.abs(data.depths[m] - d) ? i : m, 0); const i0 = near(hy.tc.top), i1 = near(hy.tc.base);
-            if (i1 > i0) scm = { i0, i1, top: hy.tc.top, base: hy.tc.base, drop: hy.tc.drop, grad: hy.tc.grad, real: true }; }
+            if (i1 > i0) {
+              const dropA = +(data.profile[i0] - data.profile[i1]).toFixed(1);
+              scm = { i0, i1, top: hy.tc.top, base: hy.tc.base, drop: dropA > 0 ? dropA : hy.tc.drop, grad: hy.tc.grad, real: true };
+            } }
         } else {
           const i30 = data.depths.indexOf(30), warm = Number.isFinite(selectedStation.curTemp) && selectedStation.curTemp >= 20;
           if (warm && i30 >= 0 && i30 < data.depths.length - 1) {
@@ -1019,10 +1100,13 @@
           }
         });
         setScmNote(scm ? `<b>${scm.real ? t.scmTitleReal(scm.top, scm.base) : t.scmTitle}</b> ${scm.real ? t.scmTextReal(scm.top, scm.base, scm.drop) : t.scmText(scm.base - scm.top, scm.drop)}` : ''); // 수온약층 설명은 그래프 아래 줄에
-        legendBox.innerHTML = (hy ? '' : `<div class="item" style="color:#94a3b8;">⚠ ${t.liveDataFallback}</div>`) +
+        const anchorNote = hy && hy._anchored
+          ? `<div class="item" style="color:#6EE7B7;">● ${lang === 'ko' ? `표층 실측 보정 (${hy._bias > 0 ? '+' : ''}${hy._bias}°C · 심층 약층 구조 유지)` : lang === 'ja' ? `表層実測補正 (${hy._bias > 0 ? '+' : ''}${hy._bias}°C)` : `Surface obs-anchored (${hy._bias > 0 ? '+' : ''}${hy._bias}°C)`}</div>`
+          : '';
+        legendBox.innerHTML = (hy ? '' : `<div class="item" style="color:#94a3b8;">⚠ ${st0._hyBusy ? t.nowLoading : t.liveDataFallback}</div>`) +
           `<div class="item"><span class="swatch" style="background:#FFB000;"></span>${t.chartDepthLabel}</div>` +
+          anchorNote +
           (hy ? `<div class="item" style="color:#7DD3FC;">${t.hycomSrc(hy.time, hy.grid.km)}</div>` : '') +
-
           (dep && dep.max1k ? `<div class="item" style="color:#7DD3FC;">${t.depthNear ? t.depthNear(dep.max300, dep.max1k) : `수심: 300m 안 ~${dep.max300 ?? '–'}m · 1km 안 ~${dep.max1k}m`}</div>` : '');
       }
     }

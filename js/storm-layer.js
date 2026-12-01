@@ -178,14 +178,26 @@
   }
 
   // ── 버튼·통합 경고 배너(태풍 접근 + 정점 해상특보) ──
+  function toggleStorms(forceVal) {
+    on = typeof forceVal === 'boolean' ? forceVal : !on;
+    try { localStorage.setItem('otemp.storms', on ? '1' : '0'); } catch (_) {}
+    drawGlobe(); drawMap(); paintBtn(); paintWarn();
+    try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
+    return on;
+  }
+  window.toggleStormLayer = toggleStorms;
+  window.stormCounts = () => ({ storms: data.storms.length, marine: data.marine.length });
+
   function paintBtn() {
-    if (!btn) { btn = document.createElement('button'); btn.id = 'btn-storms'; btn.type = 'button'; btn.onclick = () => { on = !on; try { localStorage.setItem('otemp.storms', on ? '1' : '0'); } catch (_) {} drawGlobe(); drawMap(); paintBtn(); paintWarn(); }; document.body.appendChild(btn); }
+    if (!btn) { btn = document.createElement('button'); btn.id = 'btn-storms'; btn.type = 'button'; btn.onclick = () => toggleStorms(); document.body.appendChild(btn); }
     const n = data.storms.length, m = data.marine.length, t = T();
-    btn.style.display = (n || m) ? '' : 'none';
+    const detail = typeof isDetailMode !== 'undefined' && isDetailMode;
+    btn.style.display = ((n || m) && !(window.__unifiedLayers && detail)) ? '' : 'none';
     btn.textContent = (n && m) ? t.btnBoth(n, m) : n ? t.btn(n) : t.btnM(m);
     btn.classList.toggle('on', on);
     btn.classList.toggle('marine-only', !n && m > 0);
     btn.title = [...data.storms.map(label), ...data.marine.map(alertTitle)].join(', ');
+    try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
   }
 
   function ensureWarnEl() {
@@ -309,12 +321,12 @@
   .st-name{position:absolute;left:50%;top:38px;transform:translateX(-50%);white-space:nowrap;font-size:12px;font-weight:700;color:#fff;background:rgba(127,29,29,.8);padding:1px 6px;border-radius:6px}`;
   document.head.appendChild(css);
 
-  const f = window.showDetailMap; if (typeof f === 'function') window.showDetailMap = function () { const r = f.apply(this, arguments); setTimeout(drawMap, 300); return r; };
+  const f = window.showDetailMap; if (typeof f === 'function') window.showDetailMap = function () { const r = f.apply(this, arguments); setTimeout(() => { drawMap(); paintBtn(); }, 300); return r; };
   const u = window.updateLeafletSelection; if (typeof u === 'function') window.updateLeafletSelection = function () { const r = u.apply(this, arguments); warnOpen = false; paintWarn(); if (typeof selectedStation !== 'undefined' && selectedStation) fetchSpotAlerts(selectedStation); return r; };
   window.stormSetTime = function (ms) { viewMs = ms; if (window.stormSetTime._raf) return; window.stormSetTime._raf = requestAnimationFrame(() => { window.stormSetTime._raf = 0; if (typeof isDetailMode !== 'undefined' && isDetailMode) { drawMoving(); globeDirty = true; } else drawGlobe(); }); };
   const fd = window.windDialSetTime; if (typeof fd === 'function') window.windDialSetTime = function (x) { try { const st = typeof selectedStation !== 'undefined' ? selectedStation : null, d = st && st._hourlyCache; const real = d && typeof x === 'number' ? x - Math.round((d.nowLocalMs - Date.now()) / 60000) * 60000 : null; const nv = real != null && Math.abs(real - Date.now()) > 20 * 60e3 ? real : null; if (nv !== viewMs) window.stormSetTime(nv); } catch (_) {} return fd.apply(this, arguments); };
   const fs = window.selectStation; if (typeof fs === 'function') window.selectStation = function () { const r = fs.apply(this, arguments); if (viewMs != null) window.stormSetTime(null); warnOpen = false; paintWarn(); if (typeof selectedStation !== 'undefined' && selectedStation) fetchSpotAlerts(selectedStation); return r; };
-  const fg = window.switchToGlobe; if (typeof fg === 'function') window.switchToGlobe = function () { const r = fg.apply(this, arguments); if (globeDirty) { globeDirty = false; drawGlobe(); } return r; };
+  const fg = window.switchToGlobe; if (typeof fg === 'function') window.switchToGlobe = function () { const r = fg.apply(this, arguments); if (globeDirty) { globeDirty = false; drawGlobe(); } paintBtn(); return r; };
   document.addEventListener('DOMContentLoaded', () => { setTimeout(load, 2500); setInterval(load, REFRESH); });
   window.stormsData = () => data; window.stormsOn = () => on;
 })();

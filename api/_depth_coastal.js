@@ -60,7 +60,7 @@ function parseTiffF32(buf) {
   const comp = (tags[259] && tags[259][0]) || 1;
   const bps = (tags[258] && tags[258][0]) || 32;
   if (!w || !h || bps !== 32) throw new Error(`unsupported tiff w=${w} h=${h} bps=${bps}`);
-  const out = new Float32Array(w * h);
+  const out = new Float32Array(w * h).fill(NaN);
   const decodeBuf = (off, len) => {
     const sub = buf.subarray(off, off + len);
     if (comp === 1) return sub;
@@ -70,20 +70,22 @@ function parseTiffF32(buf) {
   if (tags[322] && tags[324]) {
     const tw = tags[322][0], th = tags[323][0], offs = tags[324], bcs = tags[325], txN = Math.ceil(w / tw);
     for (let ti = 0; ti < offs.length; ti++) {
+      if (!offs[ti] || !bcs[ti]) continue; // sparse GeoTIFF empty tile
       const tb = decodeBuf(offs[ti], bcs[ti]);
       const tx = (ti % txN) * tw, ty = Math.floor(ti / txN) * th;
       for (let r = 0; r < th && ty + r < h; r++) for (let c = 0; c < tw && tx + c < w; c++) {
         const bo = (r * tw + c) * 4;
-        out[(ty + r) * w + (tx + c)] = be ? tb.readFloatBE(bo) : tb.readFloatLE(bo);
+        if (bo + 4 <= tb.length) out[(ty + r) * w + (tx + c)] = be ? tb.readFloatBE(bo) : tb.readFloatLE(bo);
       }
     }
   } else if (tags[273]) {
     const rps = (tags[278] && tags[278][0]) || h, offs = tags[273], bcs = tags[279];
     for (let si = 0; si < offs.length; si++) {
+      if (!offs[si] || !bcs[si]) continue; // sparse GeoTIFF empty strip
       const sb = decodeBuf(offs[si], bcs[si]), y0 = si * rps;
       for (let r = 0; r < rps && y0 + r < h; r++) for (let c = 0; c < w; c++) {
         const bo = (r * w + c) * 4;
-        out[(y0 + r) * w + c] = be ? sb.readFloatBE(bo) : sb.readFloatLE(bo);
+        if (bo + 4 <= sb.length) out[(y0 + r) * w + c] = be ? sb.readFloatBE(bo) : sb.readFloatLE(bo);
       }
     }
   } else throw new Error('tiff no data');
@@ -122,33 +124,79 @@ async function fromEmodnetWcs(b, getBuf) {
   return { src: 'emodnet', res: 115, grid };
 }
 
-// ── 방안 1B: NOAA NCEI DEM Mosaic 고해상도(~30m, 단 1회 Float32 GeoTIFF exportImage) ──
-async function fromNoaaHiRes(b, getText, getBuf) {
-  // 1) 9점 해상도 프로브: 실제 고해상도(<=100m, CUDEM/LiDAR/멀티빔)가 있는 구역만 사용
+// ── 방안 1B: NOAA NCEI 1~5m 멀티빔(bag_bathymetry) 우선 + DEM_all(~30m) 하이브리드 (Float32 GeoTIFF) ──
+async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
+  const latMid = (b.s + b.n) / 2;
+  const widthM = (b.e - b.w) * 111320 * Math.cos(latMid * Math.PI / 180);
+  const heightM = (b.n - b.s) * 111320;
+  const minTargetM = opts.micro ? 6 : 24;
+  const maxDim = opts.micro ? 160 : 160;
+  const f = (v) => v.toFixed(6);
+
+  // 1) NOAA bag_bathymetry (1~5m 멀티빔 원시 소나 측량)와 DEM_all 9점 해상도 프로브를 병렬 실행
+  const bagCols = Math.max(64, Math.min(maxDim, Math.round(widthM / minTargetM)));
+  const bagRows = Math.max(64, Math.min(maxDim, Math.round(heightM / minTargetM)));
+  const bagUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/bag_bathymetry/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagCols},${bagRows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
+
   const probe = [];
   for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
     probe.push([b.w + (b.e - b.w) * (0.2 + j * 0.3), b.s + (b.n - b.s) * (0.2 + i * 0.3)]);
   }
-  const body = new URLSearchParams({
+  const probeBody = new URLSearchParams({
     f: 'json', geometryType: 'esriGeometryMultipoint', returnFirstValueOnly: 'true',
     geometry: JSON.stringify({ points: probe, spatialReference: { wkid: 4326 } })
   });
-  const pj = JSON.parse(await getText('https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/getSamples', { method: 'POST', body }, 12000));
-  const sam = (pj.samples || []).filter(s => Number.isFinite(+s.resolution) && +s.resolution > 0);
+
+  const [bagBuf, probeJson] = await Promise.all([
+    getBuf(bagUrl, {}, 14000).catch(() => null),
+    getText('https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/getSamples', { method: 'POST', body: probeBody }, 12000)
+      .then(t => JSON.parse(t)).catch(() => null)
+  ]);
+
+  // 2) 멀티빔(bag_bathymetry) 유효 바다 픽셀 판별
+  let bagGrid = null, bagSea = 0;
+  if (bagBuf && bagBuf.length >= 64 && (bagBuf[0] === 0x4d || bagBuf[0] === 0x49)) {
+    try {
+      const tiff = parseTiffF32(bagBuf);
+      const g = tiffToGrid(tiff, b, (v) => v <= -90000 || v === 0);
+      if (g) {
+        for (let i = 0; i < g.z.length; i++) if (g.z[i] != null && g.z[i] < 0) bagSea++;
+        if (bagSea >= Math.max(80, Math.round(bagCols * bagRows * 0.008))) bagGrid = g;
+      }
+    } catch (_) {}
+  }
+
+  // 3) 멀티빔 실측이 존재하면(카탈리나 5m, 라구나 1~2m 등): DEM_all 배경으로 빈틈만 메워 단차 없는 초정밀 격자 완성
+  if (bagGrid) {
+    try {
+      const bgUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagGrid.cols},${bagGrid.rows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
+      const bgBuf = await getBuf(bgUrl, {}, 12000).catch(() => null);
+      if (bgBuf && bgBuf.length >= 64 && (bgBuf[0] === 0x4d || bgBuf[0] === 0x49)) {
+        const bgGrid = tiffToGrid(parseTiffF32(bgBuf), b, (v) => v <= -90000);
+        if (bgGrid && bgGrid.z.length === bagGrid.z.length) {
+          const bagMask = new Uint8Array(bagGrid.z.length);
+          for (let i = 0; i < bagGrid.z.length; i++) {
+            if (bagGrid.z[i] != null && bagGrid.z[i] < 0) bagMask[i] = 1;
+            else if (bgGrid.z[i] != null) bagGrid.z[i] = bgGrid.z[i];
+          }
+          bagGrid._bagMask = bagMask;
+        }
+      }
+    } catch (_) {}
+    const cellM = Math.max(5, Math.round(Math.max(widthM / bagGrid.cols, heightM / bagGrid.rows)));
+    return { src: 'noaa', res: cellM, hiRes: true, bag: true, grid: bagGrid };
+  }
+
+  // 4) 멀티빔이 없는 해역은 DEM_all 고해상도(<=100m, CUDEM/LiDAR — 하와이 등) 사용
+  const sam = ((probeJson && probeJson.samples) || []).filter(s => Number.isFinite(+s.resolution) && +s.resolution > 0);
   if (sam.length < 5) return { coarse: true };
-  // 중간값 기준 해상도(일부 육지 구석이 거칠어도 연안 해양이 정밀하면 통과)
   const ress = sam.map(s => +s.resolution * 111320).sort((a, z) => a - z);
   const resM = ress[Math.floor(ress.length / 2)];
-  if (!(resM <= 100)) return { coarse: true };
+  if (!(resM <= (opts.micro ? 35 : 100))) return { coarse: true };
 
-  // 2) 목표 ~30m 간격(최대 160×160)으로 Float32 GeoTIFF 1회 다운로드
-  const latMid = (b.s + b.n) / 2;
-  const widthM = (b.e - b.w) * 111320 * Math.cos(latMid * Math.PI / 180);
-  const heightM = (b.n - b.s) * 111320;
-  const targetM = Math.max(25, Math.min(40, resM * 1.5));
-  const cols = Math.max(64, Math.min(160, Math.round(widthM / targetM)));
-  const rows = Math.max(64, Math.min(160, Math.round(heightM / targetM)));
-  const f = (v) => v.toFixed(6);
+  const targetM = opts.micro ? Math.max(8, Math.min(18, resM * 1.3)) : Math.max(25, Math.min(40, resM * 1.5));
+  const cols = Math.max(64, Math.min(maxDim, Math.round(widthM / targetM)));
+  const rows = Math.max(64, Math.min(maxDim, Math.round(heightM / targetM)));
   const url = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${cols},${rows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
   const buf = await getBuf(url, {}, 18000);
   if (!buf || buf.length < 64 || (buf[0] !== 0x4d && buf[0] !== 0x49)) return null;
@@ -353,34 +401,36 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
 
   let changed = 0;
   if (!coarse) {
-    // ── 중해상도(KHOA 150m / EMODnet 115m): 연안 0~refineZone(m)만 육지 경사·OSM 태그로 정밀 보간, 바깥은 실측 100% 유지 ──
+    // ── 중해상도(KHOA 150m / EMODnet 115m) 및 멀티빔(NOAA bag): 연안 0~refineZone(m)만 보간, 실측 멀티빔 픽셀(_bagMask)은 100% 보존 ──
     const band = Math.max(ax, ay) * 1.4;
+    const bagMask = g._bagMask || null;
     const ZREF = new Float32Array(N).fill(NaN), DREF = new Float32Array(N).fill(Infinity);
     for (let i = 0; i < N; i++) {
       const v = g.z[i];
-      if (!SD[i] && v != null && v < 0 && D[i] >= refineZone && D[i] <= refineZone + band) {
+      if (bagMask) {
+        // 멀티빔 모드: 실측 멀티빔 픽셀 자체를 기준 수심으로 삼아 안쪽 빈틈(0~10m)까지 매끄럽게 보간
+        if (bagMask[i] && v != null && v < 0) { DREF[i] = 0; ZREF[i] = -v; }
+      } else if (!SD[i] && v != null && v < 0 && D[i] >= refineZone && D[i] <= refineZone + band) {
         DREF[i] = 0; ZREF[i] = -v;
       }
     }
     chamfer(DREF, R, C, ax, ay, ZREF);
     for (let i = 0; i < N; i++) {
+      if (bagMask && bagMask[i]) continue; // 실측 멀티빔 픽셀은 절대 건드리지 않음
       const d = D[i]; if (!(d < refineZone)) continue;
       const v = g.z[i];
       if (SD[i]) continue; // 육지 쪽은 기존 값 유지
       const zRef = ZREF[i];
       if (!Number.isFinite(zRef) || !(zRef > 0.5)) continue;
+      const effZone = bagMask ? Math.max(25, Math.min(refineZone, d + (DREF[i] || 0))) : refineZone;
+      const t = cl(d / effZone), s = ST[i];
+      const curve = s >= 0.5 ? 1 - Math.pow(1 - t, 1 + (s - 0.5) * 3.6) : Math.pow(t, 1 + (0.5 - s) * 0.9);
       if (v == null || v >= 0) {
-        // 해안선 바깥(바다)인데 격자 간격 때문에 육지로 뭉개진 좁은 띠도 부드럽게 물로 연결
-        const t = cl(d / refineZone), s = ST[i];
-        const curve = s >= 0.5 ? 1 - Math.pow(1 - t, 1 + (s - 0.5) * 3.6) : Math.pow(t, 1 + (0.5 - s) * 0.9);
         g.z[i] = -Math.max(0.5, zRef * curve); changed++; continue;
       }
-      const orig = -v, t = cl(d / refineZone), s = ST[i];
-      // 직벽(s=1): 1-(1-t)^2.8 (절벽 앞에서 급락) / 완만(s=0): t^1.45 (얕은 비치) / 중간(s=0.5): 선형
-      const curve = s >= 0.5 ? 1 - Math.pow(1 - t, 1 + (s - 0.5) * 3.6) : Math.pow(t, 1 + (0.5 - s) * 0.9);
+      const orig = -v;
       const shaped = Math.max(0.5, zRef * curve);
-      // 바깥쪽 30% 구간은 실측값과 매끄럽게 블렌딩 (경계 단차 0)
-      const blend = cl((1 - t) / 0.35);
+      const blend = bagMask ? 1 : cl((1 - t) / 0.35);
       const nv = -(orig + (shaped - orig) * blend);
       if (Math.abs(nv - v) > 0.05) { g.z[i] = nv; changed++; }
     }

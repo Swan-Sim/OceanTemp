@@ -95,6 +95,21 @@
       }, RETRY_MS[n - 1]);
     }
 
+    function parseKey(key) {
+      const p = key.split('_');
+      return p.length === 3 ? { z: +p[0], x: +p[1], y: +p[2] } : { z: 13, x: +p[0], y: +p[1] };
+    }
+    function tileCenterLL(x, y, z) {
+      const n = 2 ** z, lo = (x + 0.5) / n * 360 - 180;
+      const la = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + 0.5) / n))) * 180 / Math.PI;
+      return [la, lo];
+    }
+    function inUsDepthZone(lat, lon) {
+      return (lat >= 17 && lat <= 72 && lon >= -180 && lon <= -64) ||
+             (lat >= 13 && lat <= 23 && lon >= 144 && lon <= 147) ||
+             (lat >= -15 && lat <= -13 && lon >= -172 && lon <= -168);
+    }
+
     function loadNext() {
       while (dActive < DTILE_PAR && dQueue.length) {
         const key = dQueue.shift();
@@ -104,12 +119,16 @@
           if (cur && cur.st === 'load') dCache.delete(key);
           continue;
         }
-        const [x, y] = key.split('_');
+        const pk = parseKey(key);
+        const x = pk.x, y = pk.y, tz = pk.z;
         dActive++;
         const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const tm = setTimeout(() => { try { ac && ac.abort(); } catch (_) {} }, 55000);
         const rf = dRefresh.has(key);
-        fetch(`/api/spotobs?svc=dvec&x=${x}&y=${y}&v=27${profParam(+x, +y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`, ac ? { signal: ac.signal } : undefined)
+        const url = tz === 15
+          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=28${rf ? '&rf=1' : ''}`
+          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=28${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
+        fetch(url, ac ? { signal: ac.signal } : undefined)
           .then(r => r.json())
           .then(d => {
             if (rf) {
@@ -136,7 +155,7 @@
               notifyWaiters(key, e);
               scheduleDepthLabels();
             } else if (d && d.ok && d.empty) {
-              const e = { st: 'none', touched: Date.now() };
+              const e = { st: 'none', fallbackZ13: !!d.fallbackZ13, touched: Date.now() };
               dCache.set(key, e); notifyWaiters(key, e);
             } else {
               failTile(key, (d && d.error) || (d && d.retry ? 'retry' : 'fail'));
@@ -285,18 +304,45 @@
           if (!ctx || z < DEPTH_MIN_ZOOM) { setTimeout(() => done(null, tile), 0); return tile; }
 
           if (z >= DTILE_Z) {
-            const scale = 1 << (z - DTILE_Z);
-            const x13 = Math.floor(coords.x / scale), y13 = Math.floor(coords.y / scale);
-            const rx = ((coords.x % scale) + scale) % scale, ry = ((coords.y % scale) + scale) % scale;
-            const span = 4096 / scale, u0 = rx * span, v0 = ry * span;
-            const key = x13 + '_' + y13;
-            const cancel = requestVecTile(key, (entry) => {
-              if (entry && entry.st === 'ok' && entry.raw) {
-                drawVecChunk(ctx, entry.raw, z, dpr, u0, v0, span, 0, 0, sz, sz);
+            const scale13 = 1 << (z - DTILE_Z);
+            const x13 = Math.floor(coords.x / scale13), y13 = Math.floor(coords.y / scale13);
+            const rx13 = ((coords.x % scale13) + scale13) % scale13, ry13 = ((coords.y % scale13) + scale13) % scale13;
+            const span13 = 4096 / scale13, u0_13 = rx13 * span13, v0_13 = ry13 * span13;
+            const key13 = x13 + '_' + y13;
+
+            const drawZ13 = () => {
+              const cancel = requestVecTile(key13, (entry) => {
+                if (entry && entry.st === 'ok' && entry.raw) {
+                  drawVecChunk(ctx, entry.raw, z, dpr, u0_13, v0_13, span13, 0, 0, sz, sz);
+                }
+                done(null, tile);
+              });
+              if (cancel) cancels.push(cancel);
+            };
+
+            if (z >= 15) {
+              const scale15 = 1 << (z - 15);
+              const x15 = Math.floor(coords.x / scale15), y15 = Math.floor(coords.y / scale15);
+              const [cLat, cLon] = tileCenterLL(x15, y15, 15);
+              if (inUsDepthZone(cLat, cLon)) {
+                const rx15 = ((coords.x % scale15) + scale15) % scale15, ry15 = ((coords.y % scale15) + scale15) % scale15;
+                const span15 = 4096 / scale15, u0_15 = rx15 * span15, v0_15 = ry15 * span15;
+                const key15 = '15_' + x15 + '_' + y15;
+                const cancel15 = requestVecTile(key15, (entry) => {
+                  if (entry && entry.st === 'ok' && entry.raw) {
+                    drawVecChunk(ctx, entry.raw, z, dpr, u0_15, v0_15, span15, 0, 0, sz, sz);
+                    done(null, tile);
+                  } else {
+                    drawZ13();
+                  }
+                });
+                if (cancel15) cancels.push(cancel15);
+              } else {
+                drawZ13();
               }
-              done(null, tile);
-            });
-            if (cancel) cancels.push(cancel);
+            } else {
+              drawZ13();
+            }
           } else {
             // z === 12: 2×2 개의 Z13 타일을 한 장의 256×256 이미지 타일에 합성
             const half = sz / 2;
@@ -335,7 +381,7 @@
       return layer;
     }
 
-    // 수심 숫자 라벨: 디바운스(160ms) + 현재 화면 안 Z13 타일만 스캔해 1ms 미만으로 가볍게 배치
+    // 수심 숫자 라벨: 디바운스(160ms) + 현재 화면 안 Z13/Z15 타일만 스캔해 1ms 미만으로 가볍게 배치
     function scheduleDepthLabels() {
       if (dLabelTimer) clearTimeout(dLabelTimer);
       dLabelTimer = setTimeout(placeDepthLabels, 160);
@@ -351,16 +397,25 @@
       const x0 = tileX(b.getWest()), x1 = tileX(b.getEast()), y0 = tileY(b.getNorth()), y1 = tileY(b.getSouth());
       if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) return;
       const cand = {};
+      const collect = (tl) => {
+        if (!tl || tl.st !== 'ok' || !tl.lbl) return;
+        for (let i = 0; i < tl.lbl.length; i++) {
+          const p = tl.lbl[i];
+          if (z <= 12 && p[2] > 40) continue;
+          if (!b.contains([p[0], p[1]])) continue;
+          (cand[p[2]] = cand[p[2]] || []).push([c.distanceTo([p[0], p[1]]), p]);
+        }
+      };
       for (let y = y0; y <= y1; y++) {
         for (let x = x0; x <= x1; x++) {
-          const tl = dCache.get(x + '_' + y);
-          if (!tl || tl.st !== 'ok' || !tl.lbl) continue;
-          for (let i = 0; i < tl.lbl.length; i++) {
-            const p = tl.lbl[i];
-            if (z <= 12 && p[2] > 40) continue;
-            if (!b.contains([p[0], p[1]])) continue;
-            (cand[p[2]] = cand[p[2]] || []).push([c.distanceTo([p[0], p[1]]), p]);
+          let used15 = false;
+          if (z >= 15) {
+            for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++) {
+              const tl15 = dCache.get(`15_${x * 4 + dx}_${y * 4 + dy}`);
+              if (tl15 && tl15.st === 'ok') { collect(tl15); used15 = true; }
+            }
           }
+          if (!used15) collect(dCache.get(x + '_' + y));
         }
       }
       const placed = [], maxLbl = leafletMap.getSize().x < 520 ? 16 : 30;
@@ -382,6 +437,25 @@
       levels.forEach(k => put(k, 160));
     }
 
+    // [ADD] 좌표의 현재 로드된 수심 출처·해상도 메타정보 조회 (신뢰도 배지용)
+    window.getDepthMetaAt = function (lat, lon) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+      const n15 = 2 ** 15, r = lat * Math.PI / 180;
+      const x15 = Math.floor((lon + 180) / 360 * n15), y15 = Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n15);
+      const t15 = dCache.get(`15_${x15}_${y15}`);
+      if (t15 && t15.st === 'ok' && t15.raw) return { src: t15.raw.src, res: t15.raw.res, bag: !!t15.raw.bag, hiRes: !!t15.raw.hiRes, z: 15 };
+      const t13 = dCache.get(`${tileX(lon)}_${tileY(lat)}`);
+      if (t13 && t13.st === 'ok' && t13.raw) return { src: t13.raw.src, res: t13.raw.res, bag: !!t13.raw.bag, hiRes: !!t13.raw.hiRes, coarse: !!t13.raw.coarse, z: 13 };
+      return null;
+    };
+    window.toggleDepthLayer = function (forceVal) {
+      depthOn = typeof forceVal === 'boolean' ? forceVal : !depthOn;
+      try { localStorage.setItem('otemp.depthLayer2', depthOn ? '1' : '0'); } catch (_) {}
+      refreshDepthLayers();
+      return depthOn;
+    };
+    window.isDepthLayerOn = function () { return !!depthOn; };
+
     function refreshDepthLayers() {
       if (!leafletMap || !isDetailMode) return;
       updateDepthBtn();
@@ -397,15 +471,15 @@
       }
     }
 
-    // 지도 오른쪽 아래 "수심" 켜기/끄기 버튼(확대 12 이상에서만 보임)
+    // 지도 오른쪽 아래 "수심" 켜기/끄기 버튼(확대 12 이상에서만 보임 — 통합 레이어 메뉴 연동 시 자동 숨김)
     function updateDepthBtn() {
       if (!leafletMap) return;
       if (!depthBtn) {
         const Ctl = L.Control.extend({ onAdd() { const d = L.DomUtil.create('button', 'depth-btn'); d.type = 'button'; L.DomEvent.disableClickPropagation(d);
-          d.onclick = () => { depthOn = !depthOn; try { localStorage.setItem('otemp.depthLayer2', depthOn ? '1' : '0'); } catch (_) {} refreshDepthLayers(); }; depthBtn = d; return d; } });
+          d.onclick = () => { window.toggleDepthLayer(); }; depthBtn = d; return d; } });
         new Ctl({ position: 'bottomright' }).addTo(leafletMap);
       }
-      depthBtn.style.display = leafletMap.getZoom() >= DEPTH_MIN_ZOOM ? '' : 'none';
+      depthBtn.style.display = (!window.__unifiedLayers && leafletMap.getZoom() >= DEPTH_MIN_ZOOM) ? '' : 'none';
       depthBtn.classList.toggle('on', depthOn);
       depthBtn.textContent = (t.depthLayer || '수심') + (depthOn ? ' ON' : ' OFF');
     }

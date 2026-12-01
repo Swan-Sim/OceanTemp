@@ -53,14 +53,51 @@ async function stationList() {
   return body;
 }
 
-// NDBC 표준 기상 파일(.txt): 최근 45일, 최신이 위. 최근 8일만 간추려서 돌려줌 (시각은 UTC)
+// 방위 문자열(N, NNE, ..., WSW 등) → 각도(0~359°)
+const COMPASS = { N: 0, NNE: 22.5, NE: 45, ENE: 67.5, E: 90, ESE: 112.5, SE: 135, SSE: 157.5, S: 180, SSW: 202.5, SW: 225, WSW: 247.5, W: 270, WNW: 292.5, NW: 315, NNW: 337.5 };
+function parseDir(s) {
+  if (!s || s === 'MM') return null;
+  const u = String(s).toUpperCase();
+  if (u in COMPASS) return COMPASS[u];
+  const n = +s;
+  return Number.isFinite(n) && n >= 0 && n <= 360 ? n : null;
+}
+
+// NDBC 표준 기상 파일(.txt) + 스펙트럼 파랑(.spec: 너울 SwH/SwP/SwD · 풍랑 WWH/WWP/WWD · 경사도 STEEPNESS) 합산
 async function ndbcRecent(id) {
-  const text = await getText(NDBC_RT + id + '.txt', 12000);
-  const lines = text.split('\n');
+  const [txtRes, specRes] = await Promise.allSettled([
+    getText(NDBC_RT + id + '.txt', 12000),
+    getText(NDBC_RT + id + '.spec', 10000)
+  ]);
+  if (txtRes.status !== 'fulfilled') throw txtRes.reason;
+  const cutoff = Date.now() - 8 * 86400e3;
+  // .spec 파싱 → 10분 단위 타임스탬프 버킷으로 매칭
+  const specMap = new Map();
+  if (specRes.status === 'fulfilled' && specRes.value) {
+    const sl = specRes.value.split('\n');
+    const sh = (sl[0] || '').replace(/^#/, '').trim().split(/\s+/);
+    const sc = (n) => sh.indexOf(n);
+    const iSwH = sc('SwH'), iSwP = sc('SwP'), iWWH = sc('WWH'), iWWP = sc('WWP');
+    const iSwD = sc('SwD'), iWWD = sc('WWD'), iStp = sc('STEEPNESS'), iMWD = sc('MWD');
+    for (const line of sl.slice(2)) {
+      const c = line.trim().split(/\s+/);
+      if (c.length < 10) continue;
+      const t = Date.UTC(+c[0], +c[1] - 1, +c[2], +c[3], +c[4]);
+      if (!Number.isFinite(t) || t < cutoff) continue;
+      const num = (i) => (i < 0 || c[i] === undefined || c[i] === 'MM') ? null : +c[i];
+      const bk = Math.round(t / 600e3);
+      specMap.set(bk, {
+        swh: num(iSwH), swp: num(iSwP), swd: iSwD >= 0 ? parseDir(c[iSwD]) : null,
+        wwh: num(iWWH), wwp: num(iWWP), wwd: iWWD >= 0 ? parseDir(c[iWWD]) : null,
+        steep: (iStp >= 0 && c[iStp] && c[iStp] !== 'MM') ? c[iStp] : null,
+        mwd: iMWD >= 0 ? parseDir(c[iMWD]) : null
+      });
+    }
+  }
+  const lines = txtRes.value.split('\n');
   const head = (lines[0] || '').replace(/^#/, '').trim().split(/\s+/);
   const col = (n) => head.indexOf(n);
-  const iW = col('WVHT'), iT = col('WTMP'), iS = col('WSPD'), iD = col('WDIR'), iG = col('GST'), iP = col('DPD');
-  const cutoff = Date.now() - 8 * 86400e3;
+  const iW = col('WVHT'), iT = col('WTMP'), iS = col('WSPD'), iD = col('WDIR'), iG = col('GST'), iP = col('DPD'), iM = col('MWD');
   const rows = [];
   for (const line of lines.slice(2)) {
     const c = line.trim().split(/\s+/);
@@ -68,7 +105,20 @@ async function ndbcRecent(id) {
     const t = Date.UTC(+c[0], +c[1] - 1, +c[2], +c[3], +c[4]);
     if (!Number.isFinite(t) || t < cutoff) continue;
     const n = (i) => (i < 0 || c[i] === undefined || c[i] === 'MM') ? null : +c[i];
-    rows.push({ t, wvht: n(iW), wtmp: n(iT), wspd: n(iS), wdir: n(iD), gst: n(iG), dpd: n(iP) });
+    const bk = Math.round(t / 600e3);
+    const sp = specMap.get(bk) || specMap.get(bk - 1) || specMap.get(bk + 1) || null;
+    const row = { t, wvht: n(iW), wtmp: n(iT), wspd: n(iS), wdir: n(iD), gst: n(iG), dpd: n(iP), mwd: n(iM) };
+    if (sp) {
+      if (sp.swh != null) row.swh = sp.swh;
+      if (sp.swp != null) row.swp = sp.swp;
+      if (sp.swd != null) row.swd = sp.swd;
+      if (sp.wwh != null) row.wwh = sp.wwh;
+      if (sp.wwp != null) row.wwp = sp.wwp;
+      if (sp.wwd != null) row.wwd = sp.wwd;
+      if (sp.steep) row.steep = sp.steep;
+      if (row.mwd == null && sp.mwd != null) row.mwd = sp.mwd;
+    }
+    rows.push(row);
   }
   rows.sort((a, b) => a.t - b.t);
   return rows;
@@ -128,6 +178,11 @@ module.exports = async function handler(req, res) {
       try { rows = await ndbcRecent(id.toUpperCase()); } catch (e) { return send({ ok: false, id, error: 'no_data', rows: [] }, 3600); }
       return send({ ok: true, id, ms: Date.now() - t0, count: rows.length, rows }, 1200);
     }
+    if (req.query.svc === 'wavephys') {
+      const { wavePhysicsAt } = require('./_wave_physics');
+      const body = await wavePhysicsAt(req.query.lat, req.query.lon);
+      return send({ ...body, ms: Date.now() - t0 }, body && body.ok ? 86400 : 300);
+    }
     if (req.query.svc === 'wtclim') {
       const id = String(req.query.id || '');
       if (!/^\d{7}$/.test(id)) return res.status(400).json({ ok: false, error: 'id(7자리) 필요' });
@@ -141,7 +196,7 @@ module.exports = async function handler(req, res) {
       const body = await coopsDaily(id, refresh);
       return send({ ok: true, id, ms: Date.now() - t0, days: body.days }, refresh ? 0 : 43200);
     }
-    return res.status(400).json({ ok: false, error: 'svc는 stations | ndbc | wtclim | wtyears' });
+    return res.status(400).json({ ok: false, error: 'svc는 stations | ndbc | wavephys | wtclim | wtyears' });
   } catch (e) {
     res.setHeader('Cache-Control', 'no-store');
     const cause = e && e.cause ? ' (' + (e.cause.code || e.cause.message || e.cause) + ')' : '';

@@ -389,7 +389,86 @@
         try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {} }).catch(() => {});
       // [ADD] 한국·미국 정점이면 근처 관측소 실측을 뒤이어 불러와 지금까지 칸을 실측으로 바꿔요(표는 먼저 그려짐)
       runObsMerge(station);
+      // [ADD] 36방위 OSM 해안선 지형 차폐 + 연안 해변/절벽 프로파일(파고 물리 보정·해안 쇄파고 계산용)
+      fetchStationWavePhysics(station);
       return result;
+    }
+
+    // [ADD] 파고 3요소 물리 분리(수면 거칠기 · 지형 차폐 너울 · 천수/해안 쇄파고 Hb & 세트파)
+    //  api/_wave_physics.js 와 동일한 수식 — 배/수면 장판 판정과 비치 쇄파 경고를 분리
+    function evalWavePhysics(w, windMs, prof) {
+      if (!w) return null;
+      const hs = Number.isFinite(w.height) ? w.height : 0;
+      const swRaw = Number.isFinite(w.swell) ? w.swell : hs;
+      const swP = Number.isFinite(w.swellPeriod) ? w.swellPeriod : (Number.isFinite(w.period) ? w.period : 8);
+      const swDir = Number.isFinite(w.swellDir) ? w.swellDir : w.waveDir;
+
+      // 1) 단주기 풍랑(Wind Chop) 분리: CDIP 부이(462xx)는 10초 고정 분할이라 9초대 중주기 너울이 windWave에 섞임 → wwp > 8s면 풍속 SMB 상한과 조화
+      const u = Number.isFinite(windMs) ? Math.max(0, windMs) : null;
+      const smbChop = u != null ? Math.min(3.5, 0.018 * u * u) : null;
+      let chop = Number.isFinite(w.windWave) ? w.windWave : 0;
+      if (Number.isFinite(w.windWavePeriod) && w.windWavePeriod > 8.0 && smbChop != null) {
+        chop = Math.min(chop, Math.max(smbChop * 1.4, 0.25));
+      } else if (w.windWave == null && smbChop != null) {
+        chop = Math.min(hs, smbChop);
+      }
+
+      // 2) 36방위 지형 차폐 계수
+      const expAt = (dir) => {
+        if (!prof || !Array.isArray(prof.exp) || prof.exp.length !== 36 || !Number.isFinite(dir)) return 1;
+        const idx = Math.round((((dir % 360) + 360) % 360) / 10) % 36;
+        return prof.exp[idx];
+      };
+      const swExp = expAt(swDir);
+      const wvExp = expAt(w.windWaveDir != null ? w.windWaveDir : w.waveDir);
+      const effSwell = swRaw * (0.12 + 0.88 * swExp);
+      const effChop = chop * (0.25 + 0.75 * wvExp);
+
+      // 3) 수면 거칠기(보트·수면 체감): 단주기 풍랑 + 장주기 너울 기울기 체감분 (15초 장주기 너울은 외해에서 장판)
+      const slopeFeel = Math.min(0.45, Math.pow(8.5 / Math.max(5.5, swP), 2.2) * 0.35);
+      const surfaceH = Math.hypot(effChop, effSwell * slopeFeel);
+
+      // 4) 천수 변형(d < L0/2, L0=1.56*T^2) + Komar-Gaughan 해안 쇄파고 Hb & 세트파(1.45*Hb)
+      const L0 = 1.56 * swP * swP;
+      const shoalDepthM = Math.round(L0 / 2);
+      const hEff = Math.hypot(effSwell, effChop * 0.85);
+      const tEff = effSwell >= effChop ? swP : Math.max(5, w.windWavePeriod || swP);
+      const hbRaw = hEff > 0.05 ? 0.616 * Math.pow(Math.max(4, tEff) * hEff * hEff, 0.4) : 0;
+      const coastalAmp = (prof && prof.isBeach) ? 1.12 : (prof && prof.isCliff && swExp < 0.45) ? 0.75 : 1.0;
+      const breakH = Math.max(surfaceH, hbRaw * coastalAmp);
+      const setH = breakH * 1.45;
+
+      const surfaceLv = surfaceH < 0.35 ? 0 : surfaceH < 0.75 ? 1 : surfaceH < 1.3 ? 2 : 3;
+      const surfLv = breakH < 0.8 ? 0 : breakH < 1.5 ? 1 : breakH < 2.4 ? 2 : 3;
+      return {
+        surfaceH: +surfaceH.toFixed(2),
+        effSwell: +effSwell.toFixed(2),
+        effChop: +effChop.toFixed(2),
+        breakH: +breakH.toFixed(2),
+        setH: +setH.toFixed(2),
+        shoalDepthM,
+        exposure: +swExp.toFixed(2),
+        sheltered: !!(prof && prof.ok && swExp < 0.45),
+        surfaceLv,
+        surfLv
+      };
+    }
+    window.evalWavePhysics = evalWavePhysics;
+
+    function fetchStationWavePhysics(station) {
+      if (!station || !station.coords || station._wavePhys || station._wavePhysBusy || !/^https?:$/.test(location.protocol)) return;
+      station._wavePhysBusy = true;
+      const lat = station.coords[1], lon = station.coords[0];
+      fetchJSON(`/api/noaa?svc=wavephys&lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`, 20000, 0)
+        .then(j => {
+          if (j && j.ok) {
+            station._wavePhys = j;
+            if (selectedStation === station && typeof updateChart === 'function') updateChart();
+            try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {}
+          }
+        })
+        .catch(() => {})
+        .finally(() => { station._wavePhysBusy = false; });
     }
     // [FIX] 실측 합치기가 처음에 실패(관측소 서버 지연 등)하면 그 정점은 끝까지 모델 값만 보였어요 → 표를 다시 그릴 때 최대 3번까지 다시 시도
     function runObsMerge(station) {
@@ -642,14 +721,25 @@
       const s = v.reduce((a, d) => a + Math.sin(d * Math.PI / 180), 0), c = v.reduce((a, d) => a + Math.cos(d * Math.PI / 180), 0);
       return (Math.atan2(s, c) * 180 / Math.PI + 360) % 360;
     }
-    // 원시 측정(x, wt, ws, wd, gust, tide, wv, per) → 1시간 시계열
+    // 원시 측정(x, wt, ws, wd, gust, tide, wv, per, swh, swp, swd, wwh, wwp, wwd, mwd) → 1시간 시계열
     function toHourly(raw) {
       const temp = [], wind = [], tide = [], waves = [];
       groupHourly(raw).forEach(({ x, g }) => {
         const wt = avgOf(g, 'wt'); if (wt != null && wt > -3 && wt < 40) temp.push({ x, y: +wt.toFixed(2), obs: true });
         const ws = avgOf(g, 'ws'), wd = circMean(g, 'wd'); if (ws != null && wd != null) wind.push({ x, speed: ws, dir: wd, gust: maxOf(g, 'gust'), obs: true });
         const td = avgOf(g, 'tide'); if (td != null) tide.push({ x, y: td });
-        const wv = avgOf(g, 'wv'); if (wv != null) waves.push({ x, height: wv, swellPeriod: avgOf(g, 'per'), obs: true });
+        const wv = avgOf(g, 'wv');
+        if (wv != null) {
+          const swh = avgOf(g, 'swh'), swp = avgOf(g, 'swp'), swd = circMean(g, 'swd');
+          const wwh = avgOf(g, 'wwh'), wwp = avgOf(g, 'wwp'), wwd = circMean(g, 'wwd');
+          const mwd = circMean(g, 'mwd'), per = avgOf(g, 'per');
+          waves.push({
+            x, height: wv, period: per,
+            swell: swh, swellPeriod: swp != null ? swp : per, swellDir: swd != null ? swd : mwd,
+            windWave: wwh, windWavePeriod: wwp, windWaveDir: wwd, waveDir: mwd,
+            obs: true
+          });
+        }
       });
       return { temp, wind, tide, waves };
     }
@@ -660,6 +750,35 @@
       // [FIX] 실측이 48시간치뿐인 곳(대만 CWA 등)은 그 이전 구간이 통째로 사라졌어요 → 실측 시작 전은 모델 값을 그대로 둡니다
       const first = obsArr[0].x;
       return [...modelArr.filter(o => o.x < first), ...obsArr, ...modelArr.filter(o => o.x > last)];
+    }
+    // [ADD] 파고 실측 합치기: 부이가 스펙트럼(너울/풍랑/파향)을 안 줄 때도 같은 시각 모델의 파향·비율을 계승해 차폐·쇄파 물리 계산 유지
+    function spliceWaves(modelArr, obsArr) {
+      if (!obsArr.length) return modelArr;
+      const nearModel = (x) => {
+        let best = null, bd = Infinity;
+        for (const m of modelArr) { const d = Math.abs(m.x - x); if (d < bd) { bd = d; best = m; } }
+        return best && bd <= 3 * HOUR_MS ? best : null;
+      };
+      const enriched = obsArr.map(o => {
+        const m = nearModel(o.x);
+        if (!m) return o;
+        const out = { ...o };
+        if (out.waveDir == null && m.waveDir != null) out.waveDir = m.waveDir;
+        if (out.swellDir == null && m.swellDir != null) out.swellDir = m.swellDir;
+        if (out.swellPeriod == null && m.swellPeriod != null) out.swellPeriod = m.swellPeriod;
+        if (out.period == null && m.period != null) out.period = m.period;
+        // 부이에 스펙트럼(swh/wwh)이 없으면 같은 시각 모델의 풍랑/너울 비율을 실측 총파고에 적용
+        if (out.swell == null && out.windWave == null && m.height > 0.05) {
+          const ratio = o.height / m.height;
+          if (m.swell != null) out.swell = +(m.swell * ratio).toFixed(2);
+          if (m.windWave != null) out.windWave = +(m.windWave * ratio).toFixed(2);
+        } else {
+          if (out.swell == null && m.swell != null) out.swell = m.swell;
+          if (out.windWave == null && m.windWave != null) out.windWave = m.windWave;
+        }
+        return out;
+      });
+      return splice(modelArr, enriched);
     }
     function recomputeExtremes(tide) {
       const ex = [];
@@ -797,7 +916,9 @@
       const offset = Math.round((d.nowLocalMs - Date.now()) / 900e3) * 900e3;
       const hasCoopsTemp = !!(tmp && tmp.data && tmp.data.length);
       (nd && nd.ok && nd.rows || []).forEach(r => raw.push({
-        x: r.t + offset, wv: r.wvht, per: r.dpd, ...(hasCoopsTemp ? {} : { wt: r.wtmp })
+        x: r.t + offset, wv: r.wvht, per: r.dpd,
+        swh: r.swh, swp: r.swp, swd: r.swd, wwh: r.wwh, wwp: r.wwp, wwd: r.wwd, mwd: r.mwd,
+        ...(hasCoopsTemp ? {} : { wt: r.wtmp })
       }));
       const hourly = toHourly(raw);
       const sources = [];
@@ -871,7 +992,7 @@
       const h = r.hourly;
       d.temp = splice(d.temp, h.temp);
       d.wind = splice(d.wind, h.wind);
-      d.waves = splice(d.waves, h.waves);
+      d.waves = spliceWaves(d.waves, h.waves);
       if (r.tideIsMsl && (h.tide.length || r.predSeries.length)) {
         // 미국: 실측(평균해면 기준) + 그 뒤로 NOAA 조석 예측
         const obs = h.tide.map(o => ({ x: o.x, y: +o.y.toFixed(2), obs: true }));

@@ -180,6 +180,38 @@
       }
       window.__onCoastLoaded = () => { if (menu && menu.style.display !== 'none') renderMenu(); };
 
+      window.setSportMode = function (sp) {
+        if (!ORDER.includes(sp)) return;
+        sport = sp;
+        try { localStorage.setItem('otemp.sport', sport); } catch (_) {}
+        renderBtn(); paint();
+        try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {}
+        try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
+      };
+      window.setDiveSub = function (v) {
+        if (!DSUBS.includes(v)) return;
+        dsub = v;
+        try { localStorage.setItem('otemp.diveSub', dsub); } catch (_) {}
+        renderBtn(); paint();
+        try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {}
+        try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
+      };
+      window.setWindSub = function (v) {
+        if (!WSUBS.includes(v)) return;
+        wsub = v;
+        try { localStorage.setItem('otemp.windSub', wsub); } catch (_) {}
+        renderBtn(); paint();
+        try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {}
+        try { window.dispatchEvent(new Event('otemp:layers')); } catch (_) {}
+      };
+      window.getSportMeta = function () {
+        const L0 = T(), st = typeof selectedStation !== 'undefined' && selectedStation && selectedStation.isBeach ? selectedStation : null;
+        const ms = targetMs(), c = st ? condAt(st, ms) : null;
+        const face = st ? (st.face != null ? st.face : (typeof coastFace === 'function' ? coastFace(st) : null)) : null;
+        const r = st && c ? rate(sport, c, face) : null;
+        return { sport, diveSub: dsub, windSub: wsub, order: ORDER, names: L0, diveSubs: DSUBS, diveNames: DL(), windSubs: WSUBS, rating: r, counts: lastCnt };
+      };
+
       const f = window.showDetailMap;
       if (typeof f === 'function') window.showDetailMap = function () {
         const r = f.apply(this, arguments);
@@ -187,6 +219,7 @@
           if (leafletMap && !wrap) {
             const Ctl = L.Control.extend({ onAdd() {
               wrap = L.DomUtil.create('div', 'sg-wrap'); L.DomEvent.disableClickPropagation(wrap); L.DomEvent.disableScrollPropagation(wrap);
+              if (window.__unifiedLayers) wrap.style.display = 'none';
               menu = L.DomUtil.create('div', 'sg-menu', wrap); menu.style.display = 'none';
               btn = L.DomUtil.create('button', 'sg-btn', wrap); btn.type = 'button';
               btn.onclick = () => openMenu(menu.style.display === 'none');
@@ -199,6 +232,8 @@
             new Ctl({ position: 'bottomleft' }).addTo(leafletMap);
             leafletMap.on('moveend zoomend', () => { loadVisible(); schedulePaint(); });
             leafletMap.on('click', () => { if (menu && menu.style.display !== 'none') openMenu(false); });
+          } else if (wrap && window.__unifiedLayers) {
+            wrap.style.display = 'none';
           }
           loadVisible(); setTimeout(paint, 400);
         } catch (_) {}

@@ -257,9 +257,16 @@
       const st = typeof selectedStation !== 'undefined' ? selectedStation : null;
       const map = typeof leafletMap !== 'undefined' ? leafletMap : null;
       const d = st && st._hourlyCache;
-      const show = map && typeof isDetailMode !== 'undefined' && isDetailMode && d && (d.wind.length || d.waves.length || (d.current || []).length);
+      const inMap = map && typeof isDetailMode !== 'undefined' && isDetailMode;
+      const x = d ? (windDialX != null && windDialX >= d.from - 3600e3 && windDialX <= d.to + 3600e3 ? windDialX : d.nowLocalMs) : null;
+      if (typeof window.setDepthTide === 'function') {
+        const td = (inMap && st && st.coords && d && d.tide && d.tide.length)
+          ? (typeof interpAt === 'function' ? interpAt(d.tide, x) : (windDialNearest(d.tide, x) || {}).y)
+          : null;
+        window.setDepthTide(Number.isFinite(td) ? td : null, st && st.coords ? st.coords[1] : null, st && st.coords ? st.coords[0] : null);
+      }
+      const show = inMap && d && (d.wind.length || d.waves.length || (d.current || []).length);
       if (!show) { if (windDialMarker && map) { map.removeLayer(windDialMarker); } windDialMarker = null; if (window.currentTerrainField) currentTerrainField(null, null); return; }
-      const x = windDialX != null && windDialX >= d.from - 3600e3 && windDialX <= d.to + 3600e3 ? windDialX : d.nowLocalMs;
       const w = windDialNearest(d.wind, x), v = windDialNearest(d.waves, x);
       const cs0 = windDialSurfaceFix(windDialNearest(d.current, x), w, st.coords[1]);
       let cs = cs0, c5 = windDialCurrentAt(cs0, w, st.coords[1], 5), c30 = windDialCurrentAt(cs0, w, st.coords[1], 30);

@@ -43,7 +43,7 @@
     });
     const DV_MODE = (() => { try { const v = new URLSearchParams(location.search).get('dv'); return ['1', '2', '3'].includes(v) ? v : ''; } catch (_) { return ''; } })();
 
-    // 압축된 v2 등심선에서 숫자 후보([lat, lon, depth]) 한 번만 뽑아두기
+    // 압축된 v2 등심선에서 숫자 후보([lat, lon, depth]) 한 번만 뽑아두기 (초소형 노이즈 루프 제외)
     function extractLabels(d) {
       const t = d && d.tile; if (!t) return [];
       const out = [];
@@ -53,10 +53,18 @@
         Object.keys(d.Ln).forEach(k => {
           const depth = +k; if (!depth || depth < 5) return;
           (d.Ln[k] || []).forEach(arr => {
-            let x = 0, y = 0, pt = 0;
-            for (let i = 0; i < arr.length; i += 2, pt++) {
+            if (!arr || arr.length < 8) return;
+            let x = 0, y = 0, mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
+            const pts = [];
+            for (let i = 0; i < arr.length; i += 2) {
               x += arr[i]; y += arr[i + 1];
-              if (pt % 6 === 3) out.push([toLat(y), toLon(x), depth]);
+              if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+              if (y < mny) mny = y; if (y > mxy) mxy = y;
+              pts.push([x, y]);
+            }
+            if (Math.max(mxx - mnx, mxy - mny) < 90 && pts.length < 10) return; // 초소형 잡점(수십 m 이하) 라벨 제외
+            for (let pt = 0; pt < pts.length; pt++) {
+              if (pt % 6 === 3) out.push([toLat(pts[pt][1]), toLon(pts[pt][0]), depth]);
             }
           });
         });
@@ -126,8 +134,8 @@
         const tm = setTimeout(() => { try { ac && ac.abort(); } catch (_) {} }, 55000);
         const rf = dRefresh.has(key);
         const url = tz === 15
-          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=30${rf ? '&rf=1' : ''}`
-          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=30${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
+          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=31${rf ? '&rf=1' : ''}`
+          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=31${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
         fetch(url, ac ? { signal: ac.signal } : undefined)
           .then(r => r.json())
           .then(d => {
@@ -383,6 +391,36 @@
       return layer;
     }
 
+    // [ADD] 현재 선택된 포인트·시각의 조석(평균해수면 기준 m) → 수심 라벨 옆에 10(+1.2)m 형태로 표시
+    let dTide = null; // { rv, str, cls, lat, lon }
+    window.setDepthTide = function (val, lat, lon) {
+      const next = (Number.isFinite(val) && Number.isFinite(lat) && Number.isFinite(lon))
+        ? (() => {
+            const rv = Math.round(val * 10) / 10;
+            const str = rv > 0 ? `+${rv.toFixed(1)}` : rv < 0 ? rv.toFixed(1) : '0.0';
+            return { rv, str, cls: rv > 0 ? ' hi' : rv < 0 ? ' lo' : '', lat, lon };
+          })()
+        : null;
+      const same = (!dTide && !next) || (dTide && next && dTide.str === next.str && Math.abs(dTide.lat - next.lat) < 0.01 && Math.abs(dTide.lon - next.lon) < 0.01);
+      dTide = next;
+      if (!same && depthOn && typeof isDetailMode !== 'undefined' && isDetailMode && leafletMap && leafletMap.getZoom() >= DEPTH_MIN_ZOOM) {
+        scheduleDepthLabels();
+      }
+    };
+    function activeDepthTide(center) {
+      let td = dTide;
+      if (!td && typeof selectedStation !== 'undefined' && selectedStation && selectedStation.coords && selectedStation._hourlyCache && selectedStation._hourlyCache.tide && selectedStation._hourlyCache.tide.length) {
+        const d = selectedStation._hourlyCache;
+        const v = typeof interpAt === 'function' ? interpAt(d.tide, d.nowLocalMs) : null;
+        if (Number.isFinite(v)) {
+          const rv = Math.round(v * 10) / 10;
+          td = { rv, str: rv > 0 ? `+${rv.toFixed(1)}` : rv < 0 ? rv.toFixed(1) : '0.0', cls: rv > 0 ? ' hi' : rv < 0 ? ' lo' : '', lat: selectedStation.coords[1], lon: selectedStation.coords[0] };
+        }
+      }
+      if (!td || !center) return null;
+      return center.distanceTo([td.lat, td.lon]) <= 150000 ? td : null;
+    }
+
     // 수심 숫자 라벨: 디바운스(160ms) + 현재 화면 안 Z13/Z15 타일만 스캔해 1ms 미만으로 가볍게 배치
     function scheduleDepthLabels() {
       if (dLabelTimer) clearTimeout(dLabelTimer);
@@ -420,16 +458,21 @@
           if (!used15) collect(dCache.get(x + '_' + y));
         }
       }
+      const tide = activeDepthTide(c);
       const placed = [], maxLbl = leafletMap.getSize().x < 520 ? 16 : 30;
       const levels = Object.keys(cand).map(Number).sort((a, z2) => a - z2), KEY = [5, 10, 20, 30, 40];
       levels.forEach(k => cand[k].sort((a, z2) => a[0] - z2[0]));
       const put = (k, gap) => {
         if (placed.length >= maxLbl) return;
+        const showTide = !!(tide && k <= 40);
+        const effGap = showTide ? Math.max(gap, 58) : gap;
+        const html = showTide ? `${k}<span class="dl-t${tide.cls}">(${tide.str})</span>m` : `${k}m`;
+        const w = showTide ? 74 : 30;
         for (const [, p] of cand[k]) {
           const px = leafletMap.latLngToContainerPoint([p[0], p[1]]);
-          if (placed.every(q => q.distanceTo(px) > gap)) {
+          if (placed.every(q => q.distanceTo(px) > effGap)) {
             placed.push(px);
-            dLabels.addLayer(L.marker([p[0], p[1]], { interactive: false, keyboard: false, icon: L.divIcon({ className: 'depth-lbl' + (KEY.includes(k) ? '' : ' sm'), html: `${k}m`, iconSize: [30, 14], iconAnchor: [15, 7] }) }));
+            dLabels.addLayer(L.marker([p[0], p[1]], { interactive: false, keyboard: false, icon: L.divIcon({ className: 'depth-lbl' + (KEY.includes(k) ? '' : ' sm'), html, iconSize: [w, 15], iconAnchor: [w / 2, 7] }) }));
             return;
           }
         }

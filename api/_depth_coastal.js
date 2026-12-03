@@ -60,7 +60,7 @@ function parseTiffF32(buf) {
   };
   for (let i = 0; i < n; i++) {
     const o = ifd + 2 + i * 12, id = u16(o), tp = u16(o + 2), cnt = u32(o + 4);
-    if (tp === 12 && id !== 33550 && id !== 33922) continue;
+    if (tp === 12 && id !== 33550 && id !== 33922 && id !== 34264) continue;
     tags[id] = readArr(tp, cnt, o + 8);
   }
   const w = tags[256] && tags[256][0], h = tags[257] && tags[257][0];
@@ -96,13 +96,18 @@ function parseTiffF32(buf) {
       }
     }
   } else throw new Error('tiff no data');
-  // [FIX] GeoTIFF 좌표 태그(ModelPixelScale 33550 + ModelTiepoint 33922) 직접 파싱 → 서버가 범위를 늘려도 1mm 오차 없이 실제 좌표 복원
+  // [FIX] GeoTIFF 좌표 태그(33550+33922 및 GeoServer ModelTransformation 34264) 직접 파싱 → 서버 범위 보정 시에도 0mm 오차 복원
   let geo = null;
-  const sc = tags[33550], tp = tags[33922];
+  const sc = tags[33550], tp = tags[33922], mt = tags[34264];
   if (sc && sc.length >= 2 && tp && tp.length >= 6 && sc[0] > 0 && sc[1] > 0 && sc[0] < 1 && sc[1] < 1) {
     const loW = tp[3] - tp[0] * sc[0], laN = tp[4] + tp[1] * sc[1];
     if (loW >= -185 && loW <= 185 && laN >= -90 && laN <= 90) {
       geo = { loW, laN, dlo: sc[0], dla: sc[1] };
+    }
+  } else if (mt && mt.length >= 16 && mt[0] > 0 && mt[5] < 0 && mt[0] < 1 && -mt[5] < 1) {
+    const loW = mt[3], laN = mt[7];
+    if (loW >= -185 && loW <= 185 && laN >= -90 && laN <= 90) {
+      geo = { loW, laN, dlo: mt[0], dla: -mt[5] };
     }
   }
   return { w, h, data: out, geo };
@@ -132,17 +137,25 @@ function tiffToGrid(tiff, b, isNoData, opts = {}) {
   return { la0, lo0, dla, dlo, rows, cols, z, sea, land };
 }
 
-// ── 방안 1A: EMODnet 2024 WCS (Float32 GeoTIFF, 유럽 + 카리브해 ~115m) ──
+// ── 방안 1A: EMODnet 2024 WCS (Float32 GeoTIFF, 유럽 + 홍해/카리브 ~115m — 고유 1/960° 격자에 정확히 스냅해 인접 타일 0.00m 일치) ──
 async function fromEmodnetWcs(b, getBuf) {
-  const f = (v) => v.toFixed(5);
-  const step = 1 / 960; // 1/16 arc-min ≈ 0.0010417° (~115m)
-  const url = `https://ows.emodnet-bathymetry.eu/wcs?service=WCS&version=1.0.0&request=GetCoverage&coverage=emodnet:mean&bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&crs=EPSG:4326&format=GeoTIFF&resx=${step.toFixed(7)}&resy=${step.toFixed(7)}`;
+  const step = 1 / 960; // 1/16 arc-min ≈ 0.00104167° (~115m)
+  const sb = {
+    s: Math.floor(b.s / step) * step,
+    n: Math.ceil(b.n / step) * step,
+    w: Math.floor(b.w / step) * step,
+    e: Math.ceil(b.e / step) * step
+  };
+  const cols = Math.max(8, Math.round((sb.e - sb.w) / step));
+  const rows = Math.max(8, Math.round((sb.n - sb.s) / step));
+  const f = (v) => v.toFixed(7);
+  const url = `https://ows.emodnet-bathymetry.eu/wcs?service=WCS&version=1.0.0&request=GetCoverage&coverage=emodnet:mean&bbox=${f(sb.w)},${f(sb.s)},${f(sb.e)},${f(sb.n)}&crs=EPSG:4326&format=GeoTIFF&width=${cols}&height=${rows}`;
   const buf = await getBuf(url, {}, 16000);
   if (!buf || buf.length < 64 || (buf[0] !== 0x4d && buf[0] !== 0x49)) return null;
   const tiff = parseTiffF32(buf);
-  const grid = tiffToGrid(tiff, b, (v) => v === 0 || v <= -9999);
+  const grid = tiffToGrid(tiff, sb, (v) => v === 0 || v <= -9999);
   if (!grid) return null;
-  return { src: 'emodnet', res: 115, ar2: true, grid };
+  return { src: 'emodnet', res: 115, ar2: true, ar3: true, grid };
 }
 
 // ── 방안 1B: NOAA NCEI 1~5m 멀티빔(bag_bathymetry) 우선 + DEM_all(~30m) 하이브리드 (Float32 GeoTIFF) ──
@@ -151,7 +164,7 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
   const widthM = (b.e - b.w) * 111320 * Math.cos(latMid * Math.PI / 180);
   const heightM = (b.n - b.s) * 111320;
   const minTargetM = opts.micro ? 6 : 24;
-  const maxDim = opts.micro ? 160 : 160;
+  const maxDim = 160;
   const f = (v) => v.toFixed(6);
 
   // 1) NOAA bag_bathymetry (1~5m 멀티빔 원시 소나 측량)와 DEM_all 9점 해상도 프로브를 병렬 실행
@@ -180,7 +193,7 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
   const demResM = ress.length >= 5 ? ress[Math.floor(ress.length / 2)] : null;
   const bgHiRes = demResM != null && demResM <= 40;
 
-  // 2) 멀티빔(bag_bathymetry) 유효 바다 픽셀 판별
+  // 2) 멀티빔(bag_bathymetry) 유효 바다 픽셀 판별 (타일 경계에 걸쳐 좁게 들어온 측량 띠도 누락하지 않도록 임계치 완화)
   let bagGrid = null, bagSea = 0;
   if (bagBuf && bagBuf.length >= 64 && (bagBuf[0] === 0x4d || bagBuf[0] === 0x49)) {
     try {
@@ -188,7 +201,7 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
       const g = tiffToGrid(tiff, b, (v) => v <= -90000 || v === 0);
       if (g) {
         for (let i = 0; i < g.z.length; i++) if (g.z[i] != null && g.z[i] < 0) bagSea++;
-        if (bagSea >= Math.max(80, Math.round(bagCols * bagRows * 0.008))) bagGrid = g;
+        if (bagSea >= Math.max(25, Math.round(bagCols * bagRows * 0.002))) bagGrid = g;
       }
     } catch (_) {}
   }
@@ -213,14 +226,14 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
       }
     } catch (_) {}
     const cellM = Math.max(5, Math.round(Math.max(widthM / bagGrid.cols, heightM / bagGrid.rows)));
-    return { src: 'noaa', res: cellM, hiRes: true, bag: true, bgFilled, bgHiRes, ar2: true, grid: bagGrid };
+    return { src: 'noaa', res: cellM, hiRes: true, bag: true, bgFilled, bgHiRes, ar2: true, ar3: true, grid: bagGrid };
   }
 
-  // 4) 멀티빔이 없는 해역은 DEM_all 고해상도(<=100m, CUDEM/LiDAR — 하와이·연안 등) 사용
+  // 4) 멀티빔이 없는 해역은 DEM_all 고해상도(<=100m, CUDEM/LiDAR — 하와이·연안 등) 사용 (고정 targetM으로 인접 타일 해상도 완전 일치)
   if (demResM == null) return { coarse: true };
   if (!(demResM <= (opts.micro ? 35 : 100))) return { coarse: true };
 
-  const targetM = opts.micro ? Math.max(8, Math.min(18, demResM * 1.3)) : Math.max(25, Math.min(40, demResM * 1.5));
+  const targetM = opts.micro ? 10 : 28;
   const cols = Math.max(64, Math.min(maxDim, Math.round(widthM / targetM)));
   const rows = Math.max(64, Math.min(maxDim, Math.round(heightM / targetM)));
   const url = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${cols},${rows}&format=tiff&pixelType=F32&noData=-99999&adjustAspectRatio=false&f=image`;
@@ -229,8 +242,8 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
   const tiff = parseTiffF32(buf);
   const grid = tiffToGrid(tiff, b, (v) => v <= -90000, { allowLand: true });
   if (!grid) return null;
-  if (grid.landOnly) return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, landOnly: true, ar2: true, grid };
-  return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, ar2: true, grid };
+  if (grid.landOnly) return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, landOnly: true, ar2: true, ar3: true, grid };
+  return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, ar2: true, ar3: true, grid };
 }
 
 // ── 격자 쌍선형 업샘플링 (150m/450m 격자를 ~40m 작업 격자로 세분화 — 위도 무관 고정 배수로 인접 타일 격자 위상 일치) ──
@@ -262,11 +275,13 @@ function upsampleGrid(g, targetM = 35, maxDim = 220) {
   return { la0: g.la0, lo0: g.lo0, dla: g.dla / factor, dlo: g.dlo / factor, rows: R, cols: C, z };
 }
 
-// ── 방안 2A: AWS Terrarium 육지 DEM (Z=12 모자이크, 타일 경계 밖 ±0.015° ≈ 1.6km까지 포함 → 인접 타일 경사도 완전 일치) ──
+// ── 방안 2A: AWS Terrarium 육지 DEM (Z=12 모자이크, 타일 경계 밖 ±1.65km까지 위도 보정 포함 → 고위도 동서 경사도 완전 일치) ──
 async function fetchTerrariumDem(x, y, tileBox, getBuf) {
   try {
-    const t = tileBox(x, y), P = 0.015;
-    const b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
+    const t = tileBox(x, y), latMid = (t.s + t.n) / 2;
+    const cosLat = Math.max(0.3, Math.cos(latMid * Math.PI / 180));
+    const pLat = 0.015, pLon = pLat / cosLat;
+    const b = { s: t.s - pLat, n: t.n + pLat, w: t.w - pLon, e: t.e + pLon };
     const z = 12, n = 2 ** z;
     const toX = (lo) => Math.floor(((lo + 180) % 360 + 360) % 360 / 360 * n);
     const toY = (la) => { const r = Math.max(-85, Math.min(85, la)) * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n); };
@@ -287,8 +302,9 @@ async function fetchTerrariumDem(x, y, tileBox, getBuf) {
         return { w: png.w, h: png.h, box: tileBox(tx, ty, z), elev };
       })().catch(() => null));
     }
-    const tiles = (await Promise.all(jobs)).filter(Boolean);
-    return tiles.length ? { tiles } : null;
+    const res = await Promise.all(jobs);
+    const tiles = res.filter(Boolean);
+    return tiles.length ? { tiles, partial: tiles.length < jobs.length } : null;
   } catch (_) { return null; }
 }
 
@@ -308,17 +324,20 @@ function demAt(dem, lat, lon) {
   return null;
 }
 
-// ── 방안 2B: OSM 해안 지형 태그 (절벽/바위 vs 해변/모래/갯벌 — 타일 밖 ±0.015° 포함해 경계 일치) ──
+// ── 방안 2B: OSM 해안 지형 태그 (절벽/바위 vs 해변/모래/갯벌 — 타일 밖 ±1.65km 위도 보정 포함) ──
 async function fetchCoastTags(x, y, tileBox, redisPipeline, overpass) {
-  const ck = `ctag:v2:${x}_${y}`;
+  const ck = `ctag:v3:${x}_${y}`;
   try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) return JSON.parse(result); } catch (_) {}
-  const t = tileBox(x, y), P = 0.015, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
+  const t = tileBox(x, y), latMid = (t.s + t.n) / 2;
+  const cosLat = Math.max(0.3, Math.cos(latMid * Math.PI / 180));
+  const pLat = 0.015, pLon = pLat / cosLat;
+  const b = { s: t.s - pLat, n: t.n + pLat, w: t.w - pLon, e: t.e + pLon };
   const bb = `${b.s.toFixed(4)},${b.w.toFixed(4)},${b.n.toFixed(4)},${b.e.toFixed(4)}`;
-  const q = `[out:json][timeout:12];(way["natural"~"^(cliff|bare_rock|beach|sand|shoal|mud)$"](${bb});rel["natural"~"^(beach|sand|shoal|mud)$"](${bb}););out geom qt 300;`;
+  const q = `[out:json][timeout:10];(way["natural"~"^(cliff|bare_rock|beach|sand|shoal|mud)$"](${bb});rel["natural"~"^(beach|sand|shoal|mud)$"](${bb}););out geom qt 300;`;
   const steep = [], gentle = [];
   const q4 = (v) => Math.round(v * 1e4) / 1e4;
   try {
-    const j = await overpass(q, 11000);
+    const j = await overpass(q, 9000);
     const pushGeom = (geom, arr) => {
       if (!geom || !geom.length) return;
       const step = Math.max(1, Math.floor(geom.length / 20));
@@ -334,7 +353,7 @@ async function fetchCoastTags(x, y, tileBox, redisPipeline, overpass) {
     try { await redisPipeline([['SET', ck, JSON.stringify(out), 'EX', String(180 * 86400)]]); } catch (_) {}
     return out;
   } catch (_) {
-    return { s: [], g: [] }; // Overpass 실패 시에도 DEM 경사만으로 정상 동작
+    return { s: [], g: [], _err: true }; // 실패 시 DEM 경사만으로 동작하되 단기 캐시 처리 가능하도록 표시
   }
 }
 
@@ -505,10 +524,17 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
   }
   chamfer(DF, R, C, ax, ay, OF);
 
+  const dem = opts.dem || null;
   for (let i = 0; i < N; i++) {
-    const d = D[i]; if (!(d < FAR1)) continue;
     const v = g.z[i];
-    if (SD[i] && d < SHORE_W2) { if (d < SHORE_W && (v == null || v < 0)) { g.z[i] = 2; changed++; } continue; }
+    // 육지 고도(Terrarium DEM >= +4m)가 확실한 내륙에서 거친 GMRT 오차로 음수(바다)가 남은 가짜 내륙 등고선 제거
+    if (dem && v != null && v < 0) {
+      const r = Math.floor(i / C), c = i - r * C;
+      const ev = demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo);
+      if (ev != null && ev >= 4) { g.z[i] = Math.max(2, Math.round(ev * 10) / 10); changed++; continue; }
+    }
+    const d = D[i]; if (!(d < FAR1)) continue;
+    if (SD[i] && d < searchMax) { if (v == null || v < 0) { g.z[i] = 2; changed++; } continue; }
     if (v == null || v >= 0) { if (d < SHORE_W) { g.z[i] = -Math.max(0.5, 10 * d / SHORE_W); changed++; } continue; }
     const o = -v, s = ST[i];
     // 완만(비치) 곡선: 모래 해변은 벽 없이 부드럽게 깊어짐
@@ -552,10 +578,12 @@ const ACA_CODE = {
 async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
   const t = tileBox(x, y), latMid = (t.s + t.n) / 2;
   if (Math.abs(latMid) > 32) return []; // 산호초 위도대 밖은 생략
-  const ck = `aca:v2:${x}_${y}`;
+  const ck = `aca:v3:${x}_${y}`;
   try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) return JSON.parse(result); } catch (_) {}
-  const P = 0.013, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
-  const url = `https://allencoralatlas.org/geoserver/wfs?service=WFS&version=1.1.0&request=GetFeature&typeName=coral-atlas:geomorphic_data_verbose&outputFormat=application/json&srsName=EPSG:4326&bbox=${b.w.toFixed(4)},${b.s.toFixed(4)},${b.e.toFixed(4)},${b.n.toFixed(4)},EPSG:4326&maxFeatures=600`;
+  const cosLat = Math.max(0.5, Math.cos(latMid * Math.PI / 180));
+  const pLat = 0.013, pLon = pLat / cosLat;
+  const b = { s: t.s - pLat, n: t.n + pLat, w: t.w - pLon, e: t.e + pLon };
+  const url = `https://allencoralatlas.org/geoserver/wfs?service=WFS&version=1.1.0&request=GetFeature&typeName=coral-atlas:geomorphic_data_verbose&outputFormat=application/json&srsName=EPSG:4326&bbox=${b.w.toFixed(4)},${b.s.toFixed(4)},${b.e.toFixed(4)},${b.n.toFixed(4)},EPSG:4326&maxFeatures=900`;
   try {
     const txt = await getText(url, {}, 14000);
     const j = JSON.parse(txt);
@@ -581,11 +609,12 @@ async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
         if (outer) polys.push([code, outer]);
       });
     });
-    const out = polys.slice(0, 600);
+    const out = polys.slice(0, 900);
     try { await redisPipeline([['SET', ck, JSON.stringify(out), 'EX', String(180 * 86400)]]); } catch (_) {}
     return out;
   } catch (_) {
-    return [];
+    const errOut = []; errOut._err = true;
+    return errOut;
   }
 }
 

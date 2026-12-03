@@ -44,16 +44,23 @@ function parseTiffF32(buf) {
   if (!be && !(buf[0] === 0x49 && buf[1] === 0x49)) throw new Error('bad tiff magic');
   const u16 = (o) => be ? buf.readUInt16BE(o) : buf.readUInt16LE(o);
   const u32 = (o) => be ? buf.readUInt32BE(o) : buf.readUInt32LE(o);
+  const f64 = (o) => be ? buf.readDoubleBE(o) : buf.readDoubleLE(o);
   const ifd = u32(4), n = u16(ifd), tags = {};
   const readArr = (tp, cnt, valOff) => {
-    const sz = tp === 3 ? 2 : tp === 4 ? 4 : 1;
+    const sz = tp === 3 ? 2 : tp === 4 ? 4 : tp === 12 ? 8 : 1;
     const off = cnt * sz <= 4 ? valOff : u32(valOff);
     const arr = [];
-    for (let i = 0; i < cnt; i++) arr.push(tp === 3 ? u16(off + i * 2) : tp === 4 ? u32(off + i * 4) : buf[off + i]);
+    for (let i = 0; i < cnt; i++) {
+      if (tp === 3) arr.push(u16(off + i * 2));
+      else if (tp === 4) arr.push(u32(off + i * 4));
+      else if (tp === 12) arr.push(f64(off + i * 8));
+      else arr.push(buf[off + i]);
+    }
     return arr;
   };
   for (let i = 0; i < n; i++) {
     const o = ifd + 2 + i * 12, id = u16(o), tp = u16(o + 2), cnt = u32(o + 4);
+    if (tp === 12 && id !== 33550 && id !== 33922) continue;
     tags[id] = readArr(tp, cnt, o + 8);
   }
   const w = tags[256] && tags[256][0], h = tags[257] && tags[257][0];
@@ -89,14 +96,27 @@ function parseTiffF32(buf) {
       }
     }
   } else throw new Error('tiff no data');
-  return { w, h, data: out };
+  // [FIX] GeoTIFF 좌표 태그(ModelPixelScale 33550 + ModelTiepoint 33922) 직접 파싱 → 서버가 범위를 늘려도 1mm 오차 없이 실제 좌표 복원
+  let geo = null;
+  const sc = tags[33550], tp = tags[33922];
+  if (sc && sc.length >= 2 && tp && tp.length >= 6 && sc[0] > 0 && sc[1] > 0 && sc[0] < 1 && sc[1] < 1) {
+    const loW = tp[3] - tp[0] * sc[0], laN = tp[4] + tp[1] * sc[1];
+    if (loW >= -185 && loW <= 185 && laN >= -90 && laN <= 90) {
+      geo = { loW, laN, dlo: sc[0], dla: sc[1] };
+    }
+  }
+  return { w, h, data: out, geo };
 }
 
-function tiffToGrid(tiff, b, isNoData) {
+function tiffToGrid(tiff, b, isNoData, opts = {}) {
   const rows = tiff.h, cols = tiff.w;
-  const dla = (b.n - b.s) / rows, dlo = (b.e - b.w) / cols;
+  const useGeo = tiff.geo && Math.abs(tiff.geo.loW - b.w) < 0.25 && Math.abs(tiff.geo.laN - b.n) < 0.25;
+  const dla = useGeo ? tiff.geo.dla : (b.n - b.s) / rows;
+  const dlo = useGeo ? tiff.geo.dlo : (b.e - b.w) / cols;
+  const lo0 = (useGeo ? tiff.geo.loW : b.w) + dlo * 0.5;
+  const la0 = (useGeo ? (tiff.geo.laN - rows * dla) : b.s) + dla * 0.5;
   const z = new Array(rows * cols).fill(null);
-  let sea = 0;
+  let sea = 0, land = 0;
   for (let r = 0; r < rows; r++) {
     const dstR = rows - 1 - r; // TIFF 위쪽=북 → grid 아래쪽=남
     for (let c = 0; c < cols; c++) {
@@ -105,10 +125,11 @@ function tiffToGrid(tiff, b, isNoData) {
       const rv = Math.round(v * 10) / 10;
       z[dstR * cols + c] = rv;
       if (rv < 0) sea++;
+      else land++;
     }
   }
-  if (sea < 4) return null;
-  return { la0: b.s + dla * 0.5, lo0: b.w + dlo * 0.5, dla, dlo, rows, cols, z };
+  if (sea < 4) return opts.allowLand && land >= 16 ? { la0, lo0, dla, dlo, rows, cols, z, sea, land, landOnly: true } : null;
+  return { la0, lo0, dla, dlo, rows, cols, z, sea, land };
 }
 
 // ── 방안 1A: EMODnet 2024 WCS (Float32 GeoTIFF, 유럽 + 카리브해 ~115m) ──
@@ -121,7 +142,7 @@ async function fromEmodnetWcs(b, getBuf) {
   const tiff = parseTiffF32(buf);
   const grid = tiffToGrid(tiff, b, (v) => v === 0 || v <= -9999);
   if (!grid) return null;
-  return { src: 'emodnet', res: 115, grid };
+  return { src: 'emodnet', res: 115, ar2: true, grid };
 }
 
 // ── 방안 1B: NOAA NCEI 1~5m 멀티빔(bag_bathymetry) 우선 + DEM_all(~30m) 하이브리드 (Float32 GeoTIFF) ──
@@ -134,9 +155,10 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
   const f = (v) => v.toFixed(6);
 
   // 1) NOAA bag_bathymetry (1~5m 멀티빔 원시 소나 측량)와 DEM_all 9점 해상도 프로브를 병렬 실행
+  // [FIX] adjustAspectRatio=false 필수: 미지정 시 ArcGIS가 위도 범위를 ±500m 늘려 타일 경계 어긋남 + 육지 침범 발생!
   const bagCols = Math.max(64, Math.min(maxDim, Math.round(widthM / minTargetM)));
   const bagRows = Math.max(64, Math.min(maxDim, Math.round(heightM / minTargetM)));
-  const bagUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/bag_bathymetry/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagCols},${bagRows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
+  const bagUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/bag_bathymetry/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagCols},${bagRows}&format=tiff&pixelType=F32&noData=-99999&adjustAspectRatio=false&f=image`;
 
   const probe = [];
   for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
@@ -153,6 +175,11 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
       .then(t => JSON.parse(t)).catch(() => null)
   ]);
 
+  const sam = ((probeJson && probeJson.samples) || []).filter(s => Number.isFinite(+s.resolution) && +s.resolution > 0);
+  const ress = sam.map(s => +s.resolution * 111320).sort((a, z) => a - z);
+  const demResM = ress.length >= 5 ? ress[Math.floor(ress.length / 2)] : null;
+  const bgHiRes = demResM != null && demResM <= 40;
+
   // 2) 멀티빔(bag_bathymetry) 유효 바다 픽셀 판별
   let bagGrid = null, bagSea = 0;
   if (bagBuf && bagBuf.length >= 64 && (bagBuf[0] === 0x4d || bagBuf[0] === 0x49)) {
@@ -166,13 +193,14 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
     } catch (_) {}
   }
 
-  // 3) 멀티빔 실측이 존재하면(카탈리나 5m, 라구나 1~2m 등): DEM_all 배경으로 빈틈만 메워 단차 없는 초정밀 격자 완성
+  // 3) 멀티빔 실측이 존재하면(카탈리나 5m, 라구나·골든게이트 1~2m 등): DEM_all 배경으로 0~5m 연안·육지까지 단차 없이 합성
   if (bagGrid) {
+    let bgFilled = false;
     try {
-      const bgUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagGrid.cols},${bagGrid.rows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
+      const bgUrl = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${bagGrid.cols},${bagGrid.rows}&format=tiff&pixelType=F32&noData=-99999&adjustAspectRatio=false&f=image`;
       const bgBuf = await getBuf(bgUrl, {}, 12000).catch(() => null);
       if (bgBuf && bgBuf.length >= 64 && (bgBuf[0] === 0x4d || bgBuf[0] === 0x49)) {
-        const bgGrid = tiffToGrid(parseTiffF32(bgBuf), b, (v) => v <= -90000);
+        const bgGrid = tiffToGrid(parseTiffF32(bgBuf), b, (v) => v <= -90000, { allowLand: true });
         if (bgGrid && bgGrid.z.length === bagGrid.z.length) {
           const bagMask = new Uint8Array(bagGrid.z.length);
           for (let i = 0; i < bagGrid.z.length; i++) {
@@ -180,30 +208,29 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
             else if (bgGrid.z[i] != null) bagGrid.z[i] = bgGrid.z[i];
           }
           bagGrid._bagMask = bagMask;
+          bgFilled = true;
         }
       }
     } catch (_) {}
     const cellM = Math.max(5, Math.round(Math.max(widthM / bagGrid.cols, heightM / bagGrid.rows)));
-    return { src: 'noaa', res: cellM, hiRes: true, bag: true, grid: bagGrid };
+    return { src: 'noaa', res: cellM, hiRes: true, bag: true, bgFilled, bgHiRes, ar2: true, grid: bagGrid };
   }
 
-  // 4) 멀티빔이 없는 해역은 DEM_all 고해상도(<=100m, CUDEM/LiDAR — 하와이 등) 사용
-  const sam = ((probeJson && probeJson.samples) || []).filter(s => Number.isFinite(+s.resolution) && +s.resolution > 0);
-  if (sam.length < 5) return { coarse: true };
-  const ress = sam.map(s => +s.resolution * 111320).sort((a, z) => a - z);
-  const resM = ress[Math.floor(ress.length / 2)];
-  if (!(resM <= (opts.micro ? 35 : 100))) return { coarse: true };
+  // 4) 멀티빔이 없는 해역은 DEM_all 고해상도(<=100m, CUDEM/LiDAR — 하와이·연안 등) 사용
+  if (demResM == null) return { coarse: true };
+  if (!(demResM <= (opts.micro ? 35 : 100))) return { coarse: true };
 
-  const targetM = opts.micro ? Math.max(8, Math.min(18, resM * 1.3)) : Math.max(25, Math.min(40, resM * 1.5));
+  const targetM = opts.micro ? Math.max(8, Math.min(18, demResM * 1.3)) : Math.max(25, Math.min(40, demResM * 1.5));
   const cols = Math.max(64, Math.min(maxDim, Math.round(widthM / targetM)));
   const rows = Math.max(64, Math.min(maxDim, Math.round(heightM / targetM)));
-  const url = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${cols},${rows}&format=tiff&pixelType=F32&noData=-99999&f=image`;
+  const url = `https://gis.ngdc.noaa.gov/arcgis/rest/services/DEM_mosaics/DEM_all/ImageServer/exportImage?bbox=${f(b.w)},${f(b.s)},${f(b.e)},${f(b.n)}&bboxSR=4326&imageSR=4326&size=${cols},${rows}&format=tiff&pixelType=F32&noData=-99999&adjustAspectRatio=false&f=image`;
   const buf = await getBuf(url, {}, 18000);
   if (!buf || buf.length < 64 || (buf[0] !== 0x4d && buf[0] !== 0x49)) return null;
   const tiff = parseTiffF32(buf);
-  const grid = tiffToGrid(tiff, b, (v) => v <= -90000);
+  const grid = tiffToGrid(tiff, b, (v) => v <= -90000, { allowLand: true });
   if (!grid) return null;
-  return { src: 'noaa', res: Math.max(3, Math.round(Math.max(resM, targetM))), hiRes: true, grid };
+  if (grid.landOnly) return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, landOnly: true, ar2: true, grid };
+  return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, ar2: true, grid };
 }
 
 // ── 격자 쌍선형 업샘플링 (150m/450m 격자를 ~35m 작업 격자로 세분화 → 연안 직벽·5m 리프 표현 가능) ──
@@ -425,9 +452,10 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
       const effZone = bagMask ? Math.max(25, Math.min(refineZone, d + (DREF[i] || 0))) : refineZone;
       const t = cl(d / effZone), s = ST[i];
       const curve = s >= 0.5 ? 1 - Math.pow(1 - t, 1 + (s - 0.5) * 3.6) : Math.pow(t, 1 + (0.5 - s) * 0.9);
-      if (v == null || v >= 0) {
+      if (v == null || (v >= 0 && v < 0.8)) {
         g.z[i] = -Math.max(0.5, zRef * curve); changed++; continue;
       }
+      if (v >= 0.8) continue; // 실제 지형 고도(+0.8m 이상 육지)는 절대 바다로 덮어쓰지 않음
       const orig = -v;
       const shaped = Math.max(0.5, zRef * curve);
       const blend = bagMask ? 1 : cl((1 - t) / 0.35);

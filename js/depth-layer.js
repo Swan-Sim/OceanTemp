@@ -126,8 +126,8 @@
         const tm = setTimeout(() => { try { ac && ac.abort(); } catch (_) {} }, 55000);
         const rf = dRefresh.has(key);
         const url = tz === 15
-          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=28${rf ? '&rf=1' : ''}`
-          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=28${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
+          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=29${rf ? '&rf=1' : ''}`
+          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=29${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
         fetch(url, ac ? { signal: ac.signal } : undefined)
           .then(r => r.json())
           .then(d => {
@@ -155,7 +155,7 @@
               notifyWaiters(key, e);
               scheduleDepthLabels();
             } else if (d && d.ok && d.empty) {
-              const e = { st: 'none', fallbackZ13: !!d.fallbackZ13, touched: Date.now() };
+              const e = { st: 'none', fallbackZ13: !!d.fallbackZ13, landOnly: !!d.landOnly, touched: Date.now() };
               dCache.set(key, e); notifyWaiters(key, e);
             } else {
               failTile(key, (d && d.error) || (d && d.retry ? 'retry' : 'fail'));
@@ -331,6 +331,8 @@
                 const cancel15 = requestVecTile(key15, (entry) => {
                   if (entry && entry.st === 'ok' && entry.raw) {
                     drawVecChunk(ctx, entry.raw, z, dpr, u0_15, v0_15, span15, 0, 0, sz, sz);
+                    done(null, tile);
+                  } else if (entry && entry.landOnly) {
                     done(null, tile);
                   } else {
                     drawZ13();

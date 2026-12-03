@@ -271,22 +271,30 @@
         ctx.setLineDash([]);
       }
 
-      // 3) 섬·바위 해안선 (흰 실선)
+      // 3) 섬·바위 해안선 (흰 실선 — 타일 경계에 잘린 인공 직선 변은 그리지 않아 섬을 가로지르는 흰 선 방지)
       if (Array.isArray(d.Ld) && d.Ld.length) {
         ctx.strokeStyle = '#ffffff';
         ctx.globalAlpha = 0.85;
         ctx.lineWidth = 1.0 * dpr;
         ctx.beginPath();
+        const onCut = (a, b, c, e) => (a <= 1 && c <= 1) || (a >= 4095 && c >= 4095) || (b <= 1 && e <= 1) || (b >= 4095 && e >= 4095);
         for (let ri = 0; ri < d.Ld.length; ri++) {
           const arr = d.Ld[ri];
           if (arr.length < 6) continue;
           let x = arr[0], y = arr[1];
-          ctx.moveTo((x - u0) * kx + ox, (y - v0) * ky + oy);
+          const x0 = x, y0 = y;
           for (let i = 2; i < arr.length; i += 2) {
-            x += arr[i]; y += arr[i + 1];
-            ctx.lineTo((x - u0) * kx + ox, (y - v0) * ky + oy);
+            const nx = x + arr[i], ny = y + arr[i + 1];
+            if (!onCut(x, y, nx, ny)) {
+              ctx.moveTo((x - u0) * kx + ox, (y - v0) * ky + oy);
+              ctx.lineTo((nx - u0) * kx + ox, (ny - v0) * ky + oy);
+            }
+            x = nx; y = ny;
           }
-          ctx.closePath();
+          if (!onCut(x, y, x0, y0)) {
+            ctx.moveTo((x - u0) * kx + ox, (y - v0) * ky + oy);
+            ctx.lineTo((x0 - u0) * kx + ox, (y0 - v0) * ky + oy);
+          }
         }
         ctx.stroke();
       }

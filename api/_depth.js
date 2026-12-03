@@ -676,7 +676,7 @@ function decGrid(m, b64) {
   for (let i = 0; i < a.length; i++) { if (a[i] === NUL) { z[i] = null; continue; } prev += a[i]; z[i] = prev / 10; }
   return { la0: m.la0, lo0: m.lo0, dla: m.dla, dlo: m.dlo, rows: m.rows, cols: m.cols, z };
 }
-// [ADD] 타일 단위 OSM 해안선 세그먼트 캐시 (KHOA/EMODnet/NOAA 연안 경사 보정·프로필용 — 위도 보정 패딩)
+// [ADD] 타일 단위 OSM 해안선 세그먼트 캐시 (KHOA/EMODnet/NOAA 연안 경사 보정·프로필용 — 같은 요청으로 landFor 섬 고리도 함께 캐시해 Overpass 호출 절반 절감)
 async function coastSegsTile(x, y) {
   const ck = `cseg:v2:${x}_${y}`;
   const unpack = (a) => { const o = []; for (let k = 0; k + 3 < (a || []).length; k += 4) o.push([a[k], a[k + 1], a[k + 2], a[k + 3]]); return o; };
@@ -686,7 +686,22 @@ async function coastSegsTile(x, y) {
   const lines = await coastLines({ s: t.s - pLat, n: t.n + pLat, w: t.w - pLon, e: t.e + pLon });
   const flat = [];
   for (const l of lines) for (let i = 1; i < l.length; i++) flat.push(+l[i - 1][0].toFixed(5), +l[i - 1][1].toFixed(5), +l[i][0].toFixed(5), +l[i][1].toFixed(5));
-  try { await redisPipeline([['SET', ck, JSON.stringify(flat), 'EX', String(180 * 86400)]]); } catch (_) {}
+  // 같은 coastLines 결과로 섬·바위 닫힌 고리(land:v2)도 함께 저장 → landFor 중복 Overpass 호출 제거
+  const pb = { s: t.s - DTILE_PAD, n: t.n + DTILE_PAD, w: t.w - DTILE_PAD, e: t.e + DTILE_PAD };
+  const kx = cosLat * 111320, ky = 111320, rings = [];
+  for (const l of lines) {
+    if (l.length < 4 || l[0][0] !== l[l.length - 1][0] || l[0][1] !== l[l.length - 1][1]) continue;
+    let a2 = 0; for (let i = 1; i < l.length; i++) a2 += (l[i - 1][1] * kx) * (l[i][0] * ky) - (l[i][1] * kx) * (l[i - 1][0] * ky);
+    if (!(a2 > 0) || a2 / 2 < LAND_MIN_AREA) continue;
+    const c = clipRing(l.slice(0, -1), pb); if (c.length < 3) continue;
+    const th = thin(c, 1.5e-5); if (th.length >= 3) rings.push(th);
+  }
+  try {
+    await redisPipeline([
+      ['SET', ck, JSON.stringify(flat), 'EX', String(180 * 86400)],
+      ['SET', `land:v2:${x}_${y}`, JSON.stringify({ r: rings }), 'EX', String(180 * 86400)]
+    ]);
+  } catch (_) {}
   return unpack(flat);
 }
 async function rawSet(x, y, r) {
@@ -736,7 +751,8 @@ async function depthTile(x, y, opt = {}) {
           C.fetchCoastTags(x, y, tileBox, redisPipeline, overpass).catch(() => ({ s: [], g: [], _err: true })),
           C.fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText).catch(() => { const a = []; a._err = true; return a; })
         ]);
-        if (segsAll.length && (!dem || dem.partial || (tags && tags._err) || (aca && aca._err))) part = true;
+        // 필수 보조자료(DEM 또는 열대 ACA) 실패 시에만 단기 캐시(tmp) — 선택적 OSM beach/cliff 태그는 DEM 경사가 대체하므로 제외
+        if (segsAll.length && (!dem || dem.partial || (aca && aca._err))) part = true;
         const steep = C.computeSegmentSteepness(segsAll, dem, tags, lat);
         C.applyCoastalSlope(g, segsAll, steep, { coarse: true, dem });
         if (aca && aca.length) C.applyAcaShallow(g, aca);
@@ -749,18 +765,18 @@ async function depthTile(x, y, opt = {}) {
       try {
         if (!r.bag) g = C.upsampleGrid(g, 35, 160);
         let auxErr = false;
-        const capMs = r.bag ? 6000 : 12000;
+        const capMs = r.bag ? 6000 : 14000;
         const fast = (p, fb, markErr) => Promise.race([
           p.catch(() => { if (markErr) auxErr = true; return fb; }),
           new Promise(res => setTimeout(() => { if (markErr) auxErr = true; res(fb); }, capMs))
         ]);
         const [segs, dem, tags, aca] = await Promise.all([
-          fast(coastSegsTile(x, y), [], true),
+          fast(coastSegsTile(x, y), [], !r.bag),
           fast(C.fetchTerrariumDem(x, y, tileBox, getBuf), null, false),
           fast(C.fetchCoastTags(x, y, tileBox, redisPipeline, overpass), { s: [], g: [], _err: true }, false),
           r.bag ? Promise.resolve([]) : fast(C.fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText), [], false)
         ]);
-        if (auxErr || (segs && segs.length && (!dem || dem.partial || (tags && tags._err) || (aca && aca._err)))) part = true;
+        if (!r.bag && (auxErr || (segs && segs.length && (!dem || dem.partial || (aca && aca._err))))) part = true;
         if (segs && segs.length) {
           usedSegs = segs;
           const steep = C.computeSegmentSteepness(segs, dem, tags, lat);

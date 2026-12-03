@@ -233,10 +233,9 @@ async function fromNoaaHiRes(b, getText, getBuf, opts = {}) {
   return { src: 'noaa', res: Math.max(3, Math.round(Math.max(demResM, targetM))), hiRes: true, ar2: true, grid };
 }
 
-// ── 격자 쌍선형 업샘플링 (150m/450m 격자를 ~35m 작업 격자로 세분화 → 연안 직벽·5m 리프 표현 가능) ──
-function upsampleGrid(g, targetM = 35, maxDim = 180) {
-  const latMid = g.la0 + (g.rows - 1) * g.dla / 2;
-  const cellM = Math.max(g.dla * 111320, g.dlo * 111320 * Math.cos(latMid * Math.PI / 180));
+// ── 격자 쌍선형 업샘플링 (150m/450m 격자를 ~40m 작업 격자로 세분화 — 위도 무관 고정 배수로 인접 타일 격자 위상 일치) ──
+function upsampleGrid(g, targetM = 35, maxDim = 220) {
+  const cellM = g.dla * 111320;
   if (!(cellM > targetM * 1.35) || g.rows < 2 || g.cols < 2) return g;
   const factor = Math.min(
     Math.ceil(cellM / targetM),
@@ -263,45 +262,63 @@ function upsampleGrid(g, targetM = 35, maxDim = 180) {
   return { la0: g.la0, lo0: g.lo0, dla: g.dla / factor, dlo: g.dlo / factor, rows: R, cols: C, z };
 }
 
-// ── 방안 2A: AWS Terrarium 30m 육지 DEM (Z=13 PNG, 256×256) ──
+// ── 방안 2A: AWS Terrarium 육지 DEM (Z=12 모자이크, 타일 경계 밖 ±0.015° ≈ 1.6km까지 포함 → 인접 타일 경사도 완전 일치) ──
 async function fetchTerrariumDem(x, y, tileBox, getBuf) {
   try {
-    const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/13/${x}/${y}.png`;
-    const buf = await getBuf(url, {}, 10000);
-    const png = parsePng(buf);
-    if (png.bpp < 3) return null;
-    const elev = new Float32Array(png.w * png.h);
-    for (let i = 0; i < png.w * png.h; i++) {
-      const o = i * png.bpp;
-      elev[i] = png.data[o] * 256 + png.data[o + 1] + png.data[o + 2] / 256 - 32768;
+    const t = tileBox(x, y), P = 0.015;
+    const b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
+    const z = 12, n = 2 ** z;
+    const toX = (lo) => Math.floor(((lo + 180) % 360 + 360) % 360 / 360 * n);
+    const toY = (la) => { const r = Math.max(-85, Math.min(85, la)) * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n); };
+    const x0 = toX(b.w), x1 = toX(b.e), y0 = toY(b.n), y1 = toY(b.s);
+    const xs = x0 <= x1 ? Array.from({ length: x1 - x0 + 1 }, (_, i) => x0 + i) : [x0, x1];
+    const jobs = [];
+    for (let ty = y0; ty <= y1; ty++) for (const tx of xs) {
+      if (ty < 0 || ty >= n) continue;
+      jobs.push((async () => {
+        const buf = await getBuf(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${tx}/${ty}.png`, {}, 9000);
+        const png = parsePng(buf);
+        if (png.bpp < 3) return null;
+        const elev = new Float32Array(png.w * png.h);
+        for (let i = 0; i < png.w * png.h; i++) {
+          const o = i * png.bpp;
+          elev[i] = png.data[o] * 256 + png.data[o + 1] + png.data[o + 2] / 256 - 32768;
+        }
+        return { w: png.w, h: png.h, box: tileBox(tx, ty, z), elev };
+      })().catch(() => null));
     }
-    return { w: png.w, h: png.h, box: tileBox(x, y), elev };
+    const tiles = (await Promise.all(jobs)).filter(Boolean);
+    return tiles.length ? { tiles } : null;
   } catch (_) { return null; }
 }
 
 function demAt(dem, lat, lon) {
   if (!dem) return null;
-  const b = dem.box;
-  if (lat < b.s || lat > b.n || lon < b.w || lon > b.e) return null;
-  const fx = (lon - b.w) / (b.e - b.w) * (dem.w - 1);
-  const fy = (b.n - lat) / (b.n - b.s) * (dem.h - 1);
-  const c = Math.max(0, Math.min(dem.w - 2, Math.floor(fx)));
-  const r = Math.max(0, Math.min(dem.h - 2, Math.floor(fy)));
-  const a = fx - c, d = fy - r, e = dem.elev, W = dem.w;
-  return e[r * W + c] * (1 - a) * (1 - d) + e[r * W + c + 1] * a * (1 - d) + e[(r + 1) * W + c] * (1 - a) * d + e[(r + 1) * W + c + 1] * a * d;
+  const list = dem.tiles || [dem];
+  for (let ti = 0; ti < list.length; ti++) {
+    const t = list[ti], b = t.box;
+    if (lat < b.s || lat > b.n || lon < b.w || lon > b.e) continue;
+    const fx = (lon - b.w) / (b.e - b.w) * (t.w - 1);
+    const fy = (b.n - lat) / (b.n - b.s) * (t.h - 1);
+    const c = Math.max(0, Math.min(t.w - 2, Math.floor(fx)));
+    const r = Math.max(0, Math.min(t.h - 2, Math.floor(fy)));
+    const a = fx - c, d = fy - r, e = t.elev, W = t.w;
+    return e[r * W + c] * (1 - a) * (1 - d) + e[r * W + c + 1] * a * (1 - d) + e[(r + 1) * W + c] * (1 - a) * d + e[(r + 1) * W + c + 1] * a * d;
+  }
+  return null;
 }
 
-// ── 방안 2B: OSM 해안 지형 태그 (절벽/바위 vs 해변/모래/갯벌) ──
+// ── 방안 2B: OSM 해안 지형 태그 (절벽/바위 vs 해변/모래/갯벌 — 타일 밖 ±0.015° 포함해 경계 일치) ──
 async function fetchCoastTags(x, y, tileBox, redisPipeline, overpass) {
-  const ck = `ctag:v1:${x}_${y}`;
+  const ck = `ctag:v2:${x}_${y}`;
   try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) return JSON.parse(result); } catch (_) {}
-  const t = tileBox(x, y), P = 0.008, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
+  const t = tileBox(x, y), P = 0.015, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
   const bb = `${b.s.toFixed(4)},${b.w.toFixed(4)},${b.n.toFixed(4)},${b.e.toFixed(4)}`;
-  const q = `[out:json][timeout:15];(way["natural"~"^(cliff|bare_rock|beach|sand|shoal|mud)$"](${bb});rel["natural"~"^(beach|sand|shoal|mud)$"](${bb}););out geom qt 250;`;
+  const q = `[out:json][timeout:12];(way["natural"~"^(cliff|bare_rock|beach|sand|shoal|mud)$"](${bb});rel["natural"~"^(beach|sand|shoal|mud)$"](${bb}););out geom qt 300;`;
   const steep = [], gentle = [];
   const q4 = (v) => Math.round(v * 1e4) / 1e4;
   try {
-    const j = await overpass(q, 14000);
+    const j = await overpass(q, 11000);
     const pushGeom = (geom, arr) => {
       if (!geom || !geom.length) return;
       const step = Math.max(1, Math.floor(geom.length / 20));
@@ -535,12 +552,12 @@ const ACA_CODE = {
 async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
   const t = tileBox(x, y), latMid = (t.s + t.n) / 2;
   if (Math.abs(latMid) > 32) return []; // 산호초 위도대 밖은 생략
-  const ck = `aca:v1:${x}_${y}`;
+  const ck = `aca:v2:${x}_${y}`;
   try { const [{ result }] = await redisPipeline([['GET', ck]]); if (result) return JSON.parse(result); } catch (_) {}
-  const P = 0.005, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
-  const url = `https://allencoralatlas.org/geoserver/wfs?service=WFS&version=1.1.0&request=GetFeature&typeName=coral-atlas:geomorphic_data_verbose&outputFormat=application/json&srsName=EPSG:4326&bbox=${b.w.toFixed(4)},${b.s.toFixed(4)},${b.e.toFixed(4)},${b.n.toFixed(4)},EPSG:4326&maxFeatures=250`;
+  const P = 0.013, b = { s: t.s - P, n: t.n + P, w: t.w - P, e: t.e + P };
+  const url = `https://allencoralatlas.org/geoserver/wfs?service=WFS&version=1.1.0&request=GetFeature&typeName=coral-atlas:geomorphic_data_verbose&outputFormat=application/json&srsName=EPSG:4326&bbox=${b.w.toFixed(4)},${b.s.toFixed(4)},${b.e.toFixed(4)},${b.n.toFixed(4)},EPSG:4326&maxFeatures=600`;
   try {
-    const txt = await getText(url, {}, 12000);
+    const txt = await getText(url, {}, 14000);
     const j = JSON.parse(txt);
     const q5 = (v) => Math.round(v * 1e5) / 1e5;
     const simp = (ring) => {
@@ -564,7 +581,7 @@ async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
         if (outer) polys.push([code, outer]);
       });
     });
-    const out = polys.slice(0, 320);
+    const out = polys.slice(0, 600);
     try { await redisPipeline([['SET', ck, JSON.stringify(out), 'EX', String(180 * 86400)]]); } catch (_) {}
     return out;
   } catch (_) {
@@ -572,7 +589,7 @@ async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
   }
 }
 
-// ACA 5m 리프 지형 → 얕은 수심(0~15m) & 외곽 리프 드롭오프 보정
+// ACA 5m 리프 지형 → 얕은 수심(0~15m) & 리프 외곽 드롭오프 월 보정 (미태깅 외곽 엣지 포함 일관 적용 + 부드러운 전이)
 function applyAcaShallow(g, acaPolys) {
   if (!acaPolys || !acaPolys.length) return 0;
   const R = g.rows, C = g.cols, N = R * C;
@@ -607,34 +624,76 @@ function applyAcaShallow(g, acaPolys) {
     }
   }
 
-  // 리프 플랫/크레스트(1,2) 경계로부터의 거리(m) → 외곽 리프 슬로프(7,8) 드롭오프 깊이 계산용
+  // 리프 플랫/크레스트(1,2) 경계 거리(DFlat) + 육지(z>=0) 거리(DLand) → 리프의 '바다 쪽'과 '해변(안쪽) 사이 틈'을 360° 방향 무관하게 정확 구분
+  const DLand = new Float32Array(N).fill(Infinity);
+  let hasLand = false;
+  for (let i = 0; i < N; i++) { const v = g.z[i]; if (v == null || v >= 0) { DLand[i] = 0; hasLand = true; } }
+  if (hasLand) chamfer(DLand, R, C, ax, ay);
+
   const DFlat = new Float32Array(N).fill(Infinity);
+  const FlatDLand = new Float32Array(N).fill(0);
   let hasFlat = false;
-  for (let i = 0; i < N; i++) { if (cls[i] === 1 || cls[i] === 2) { DFlat[i] = 0; hasFlat = true; } }
-  if (hasFlat) chamfer(DFlat, R, C, ax, ay);
+  for (let i = 0; i < N; i++) {
+    if (cls[i] === 1 || cls[i] === 2) { DFlat[i] = 0; FlatDLand[i] = hasLand ? DLand[i] : 0; hasFlat = true; }
+  }
+  if (hasFlat) chamfer(DFlat, R, C, ax, ay, FlatDLand);
+
+  const rc = Math.max(1, Math.round(900 / ax)), rr = Math.max(1, Math.round(900 / ay));
+  const M0 = new Float32Array(N), M1 = new Float32Array(N), M = new Float32Array(N);
+  for (let i = 0; i < N; i++) { const v = g.z[i]; M0[i] = v != null && v < 0 ? -v : 0; }
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) { let m = 0; for (let k = Math.max(0, c - rc); k <= Math.min(C - 1, c + rc); k++) m = Math.max(m, M0[r * C + k]); M1[r * C + c] = m; }
+  for (let c = 0; c < C; c++) for (let r = 0; r < R; r++) { let m = 0; for (let k = Math.max(0, r - rr); k <= Math.min(R - 1, r + rr); k++) m = Math.max(m, M1[k * C + c]); M[r * C + c] = m; }
 
   let changed = 0;
   for (let i = 0; i < N; i++) {
-    const code = cls[i]; if (!code) continue;
     const v = g.z[i]; if (v == null || v >= 0) continue; // 육지는 유지
-    const cur = -v;
+    const code = cls[i], cur = -v;
+    const isSeaward = !hasLand || (DLand[i] > FlatDLand[i] + 15);
     let nv = cur;
-    if (code === 1) nv = Math.min(cur, 1.0); // Reef Crest (~1m)
-    else if (code === 2) nv = Math.min(cur, 1.8); // Reef Flat (~1.5~2m)
-    else if (code === 3) nv = cur > 6 ? 4.0 : Math.min(cur, 4.5); // Shallow Lagoon (~3~5m)
+    if (code === 1) nv = Math.min(Math.max(cur, 1.1), 1.2); // Reef Crest (~1.1m, 1m 채움 누락 구멍 방지)
+    else if (code === 2) nv = Math.min(Math.max(cur, 1.2), 1.8); // Reef Flat (~1.2~1.8m, 2m 점선 안쪽 산호 평탄대)
+    else if (code === 3) nv = cur > 6 ? 4.0 : Math.min(Math.max(cur, 1.5), 4.5); // Shallow Lagoon (~3~5m)
     else if (code === 4) nv = cur > 16 ? 10.0 : cur; // Deep Lagoon (~8~12m)
     else if (code === 5) nv = cur > 15 ? 7.5 : cur; // Back Reef Slope (~5~12m)
     else if (code === 6) nv = cur > 22 ? 14.0 : cur; // Plateau (~10~18m)
-    else if (code === 7) { // Sheltered Reef Slope: 완만한 리프 경사 (5m → 22m)
-      const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 60;
-      const target = 4.5 + 17.5 * cl(d / 110);
-      nv = Math.max(cur, target);
-    } else if (code === 8) { // Reef Slope (Outer drop-off): 급경사 리프 월 (4m → 32m)
+    else if (!code && hasFlat && !isSeaward && DFlat[i] > 0 && DFlat[i] <= 120) {
+      // 리프 플랫과 해변 사이의 얕은 조간대 틈: 절대 깊어지지 않고 1.1~1.5m 유지
+      nv = Math.min(Math.max(cur, 1.1), 1.5);
+    } else if (code === 8 && isSeaward) { // Reef Slope (Outer drop-off): 급경사 리프 월 (2.5m → 34m)
       const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 50;
-      const target = 4.0 + 28.0 * cl(d / 85);
+      const target = 2.5 + 31.5 * cl(d / 95);
       nv = Math.max(cur, target);
-    }
+    } else if ((code === 7 && isSeaward) || (hasFlat && !code && isSeaward && DFlat[i] > 0 && DFlat[i] <= 240 && M[i] >= 25)) {
+      // [FIX] Sheltered Reef Slope(7) 또는 ACA가 슬로프를 누락한 리프 외곽(예: 모알보알 카사이 포인트):
+      //       리프 플랫의 '바다 쪽' 경계 바깥에서만 일관된 드롭오프 월을 생성하고 130~240m에서 원래 GMRT와 부드럽게 연결 → 타일 경계 단차 제거!
+      const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 60;
+      const deepK = cl((M[i] - 20) / 30);
+      const wall = 2.2 + 25.8 * cl(d / 115); // 15m→5.5m, 35m→10m, 80m→20m, 115m→28m
+      const fade = code === 7 ? 1 : (d <= 130 ? 1 : 1 - cl((d - 130) / 110));
+      const target = cur + (Math.max(cur, wall) - cur) * deepK * fade;
+      nv = Math.max(cur, target);
+    } else continue;
     if (Math.abs(-nv - v) > 0.05) { g.z[i] = -nv; changed++; }
+  }
+
+  // 리프 외곽 드롭오프 구간(리프 플랫 바깥 320m 이내) 2회 부드럽게 다듬기 → 각진 다각형 지그재그 제거
+  if (hasFlat) {
+    for (let pass = 0; pass < 2; pass++) {
+      const src = g.z.slice();
+      for (let r = 1; r < R - 1; r++) for (let c = 1; c < C - 1; c++) {
+        const i = r * C + c;
+        if (cls[i] === 1 || cls[i] === 2) continue;
+        if (hasLand && DLand[i] <= FlatDLand[i] + 15) continue;
+        if (!(DFlat[i] > 0 && DFlat[i] <= 320)) continue;
+        const v0 = src[i]; if (v0 == null || v0 >= -2.2) continue;
+        let sum = v0 * 4, w = 4;
+        for (const [dr, dc, wt] of [[-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1]]) {
+          const j = (r + dr) * C + (c + dc), vj = src[j];
+          if (vj != null && vj < -1.0 && cls[j] !== 1 && cls[j] !== 2) { sum += vj * wt; w += wt; }
+        }
+        g.z[i] = sum / w;
+      }
+    }
   }
   return changed;
 }

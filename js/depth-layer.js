@@ -126,8 +126,8 @@
         const tm = setTimeout(() => { try { ac && ac.abort(); } catch (_) {} }, 55000);
         const rf = dRefresh.has(key);
         const url = tz === 15
-          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=29${rf ? '&rf=1' : ''}`
-          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=29${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
+          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=30${rf ? '&rf=1' : ''}`
+          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=30${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
         fetch(url, ac ? { signal: ac.signal } : undefined)
           .then(r => r.json())
           .then(d => {

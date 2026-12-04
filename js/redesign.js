@@ -1150,14 +1150,22 @@
   // ── 11B. 3D Globe Controller (Eliminates High-Latitude / Polar Mercator Distortion on Zoom-Out) ──
   const GlobeCtrl = (() => {
     const R = 100, DEG = Math.PI / 180;
-    const MIN_D = 152, EXIT_D = 162, ENTER_D = 228, MAX_D = 380;
-    let inited = false, rafId = 0, running = false;
+    const BASE_MIN_D = 152, BASE_EXIT_D = 166, BASE_ENTER_D = 278, BASE_FULL_D = 308, BASE_MAX_D = 430;
+    let inited = false, rafId = 0, running = false, lastTs = 0;
     let renderer, scene, camera, globeGroup, sstMesh, sstLoaded = false;
-    let ovCanvas, ovCtx, cssW = 0, cssH = 0;
+    let ovCanvas, ovCtx, cssW = 0, cssH = 0, pScale = 1;
     let rx = 0.25, ry = -3.7, targetRx = 0.25, targetRy = -3.7;
-    let velX = 0, velY = 0, dist = ENTER_D, targetDist = ENTER_D;
-    let isDragging = false, dragMoved = false, px0 = 0, py0 = 0, pinch0 = 0, pinchD0 = ENTER_D;
+    let velX = 0, velY = 0, dist = BASE_ENTER_D, targetDist = BASE_ENTER_D;
+    let isDragging = false, dragMoved = false, px0 = 0, py0 = 0, pinch0 = 0, pinchD0 = BASE_ENTER_D;
     let hitDots = [], exitGuardUntil = 0;
+
+    const lim = () => ({
+      min: BASE_MIN_D * pScale,
+      exit: BASE_EXIT_D * pScale,
+      enter: BASE_ENTER_D * pScale,
+      full: BASE_FULL_D * pScale,
+      max: BASE_MAX_D * pScale
+    });
 
     function latLon2Vec(lat, lon, r) {
       const phi = (90 - lat) * DEG, theta = (lon + 180) * DEG;
@@ -1197,14 +1205,17 @@
           const raw = g.v[i];
           if (raw == null || !Number.isFinite(raw)) continue;
           const [r2, g2, b2] = sstRgb(raw * sc);
-          d[i * 4] = r2; d[i * 4 + 1] = g2; d[i * 4 + 2] = b2; d[i * 4 + 3] = 148;
+          d[i * 4] = r2; d[i * 4 + 1] = g2; d[i * 4 + 2] = b2; d[i * 4 + 3] = 152;
         }
         ctx.putImageData(img, 0, 0);
         const tex = new THREE.CanvasTexture(cv);
         tex.colorSpace = THREE.SRGBColorSpace;
+        tex.generateMipmaps = false;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
         tex.needsUpdate = true;
         sstMesh = new THREE.Mesh(
-          new THREE.SphereGeometry(R + 0.45, 64, 64),
+          new THREE.SphereGeometry(R + 0.4, 64, 64),
           new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.72, depthWrite: false })
         );
         sstMesh.visible = !!S.layers.sst;
@@ -1216,12 +1227,12 @@
       const pts = [];
       for (let lat = -60; lat <= 60; lat += 30) {
         for (let lon = -180; lon < 180; lon += 4) {
-          pts.push(latLon2Vec(lat, lon, R + 0.28), latLon2Vec(lat, lon + 4, R + 0.28));
+          pts.push(latLon2Vec(lat, lon, R + 0.25), latLon2Vec(lat, lon + 4, R + 0.25));
         }
       }
       for (let lon = -180; lon < 180; lon += 30) {
         for (let lat = -84; lat < 84; lat += 4) {
-          pts.push(latLon2Vec(lat, lon, R + 0.28), latLon2Vec(lat + 4, lon, R + 0.28));
+          pts.push(latLon2Vec(lat, lon, R + 0.25), latLon2Vec(lat + 4, lon, R + 0.25));
         }
       }
       const geom = new THREE.BufferGeometry().setFromPoints(pts);
@@ -1230,14 +1241,14 @@
 
     function buildAtmosphere() {
       return new THREE.Mesh(
-        new THREE.SphereGeometry(R + 4.8, 64, 64),
+        new THREE.SphereGeometry(R + 5.2, 64, 64),
         new THREE.ShaderMaterial({
           side: THREE.BackSide,
           transparent: true,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
           vertexShader: `varying vec3 vN; void main(){ vN = normalize(normalMatrix * normal); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
-          fragmentShader: `varying vec3 vN; void main(){ float i = pow(0.66 - dot(vN, vec3(0.0, 0.0, 1.0)), 3.2); gl_FragColor = vec4(0.22, 0.74, 0.97, clamp(i * 0.75, 0.0, 0.75)); }`
+          fragmentShader: `varying vec3 vN; void main(){ float i = pow(0.66 - dot(vN, vec3(0.0, 0.0, 1.0)), 3.2); gl_FragColor = vec4(0.22, 0.74, 0.97, clamp(i * 0.78, 0.0, 0.78)); }`
         })
       );
     }
@@ -1246,21 +1257,27 @@
       const pos = new Float32Array(700 * 3);
       for (let i = 0; i < 700; i++) {
         const u = Math.random(), v = Math.random();
-        const th = u * Math.PI * 2, ph = Math.acos(2 * v - 1), rr = 720 + Math.random() * 220;
+        const th = u * Math.PI * 2, ph = Math.acos(2 * v - 1), rr = 960 + Math.random() * 340;
         pos[i * 3] = rr * Math.sin(ph) * Math.cos(th);
         pos[i * 3 + 1] = rr * Math.cos(ph);
         pos[i * 3 + 2] = rr * Math.sin(ph) * Math.sin(th);
       }
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      return new THREE.Points(g, new THREE.PointsMaterial({ color: 0xdbeafe, size: 1.5, transparent: true, opacity: 0.48 }));
+      return new THREE.Points(g, new THREE.PointsMaterial({ color: 0xdbeafe, size: 1.6, transparent: true, opacity: 0.50 }));
     }
 
     function updateCameraOffset() {
       if (!camera || !cssW || !cssH) return;
-      const dockOpen = window.innerWidth >= 960 && !$('briefing-dock').classList.contains('collapsed');
-      if (dockOpen) camera.setViewOffset(cssW, cssH, -195, 0, cssW, cssH);
-      else camera.clearViewOffset();
+      const isDesk = window.innerWidth >= 960;
+      const dockOpen = isDesk && !$('briefing-dock').classList.contains('collapsed');
+      if (dockOpen) {
+        camera.setViewOffset(cssW, cssH, -208, 0, cssW, cssH);
+      } else if (!isDesk && S.snap === 'half') {
+        camera.setViewOffset(cssW, cssH, 0, Math.round(cssH * 0.14), cssW, cssH);
+      } else {
+        camera.clearViewOffset();
+      }
       camera.aspect = cssW / Math.max(1, cssH);
       camera.updateProjectionMatrix();
     }
@@ -1270,6 +1287,13 @@
       const stage = $('globe-stage');
       cssW = stage.clientWidth || window.innerWidth;
       cssH = stage.clientHeight || window.innerHeight;
+      const aspect = cssW / Math.max(1, cssH);
+      const prevScale = pScale;
+      pScale = aspect < 0.95 ? clamp(1.06 / aspect, 1.0, 2.25) : 1.0;
+      if (prevScale > 0 && Math.abs(pScale - prevScale) > 0.01) {
+        const ratio = pScale / prevScale;
+        dist *= ratio; targetDist *= ratio;
+      }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       renderer.setPixelRatio(dpr);
       renderer.setSize(cssW, cssH, false);
@@ -1287,14 +1311,14 @@
       ovCtx = ovCanvas.getContext('2d');
 
       scene = new THREE.Scene();
-      camera = new THREE.PerspectiveCamera(42, 1, 1, 2000);
+      camera = new THREE.PerspectiveCamera(42, 1, 1, 2800);
       camera.position.set(0, 0, dist);
 
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       host.appendChild(renderer.domElement);
 
-      scene.add(new THREE.AmbientLight(0xffffff, 1.05));
+      scene.add(new THREE.AmbientLight(0xffffff, 1.12));
       const sun = new THREE.DirectionalLight(0xe0f2fe, 0.65);
       sun.position.set(220, 140, 260);
       scene.add(sun);
@@ -1319,12 +1343,14 @@
       bindEvents();
     }
 
-    function setCenter(lat, lon, startDist) {
+    function setCenter(lat, lon, startBaseDist) {
       rx = targetRx = clamp(lat, -82, 82) * DEG;
       ry = targetRy = -(lon + 90) * DEG;
       velX = velY = 0;
-      if (startDist) { dist = targetDist = clamp(startDist, MIN_D, MAX_D); }
-      exitGuardUntil = Date.now() + 420;
+      const L = lim();
+      const d = startBaseDist ? startBaseDist * pScale : L.enter;
+      dist = targetDist = clamp(d, L.min, L.max);
+      exitGuardUntil = Date.now() + 360;
     }
 
     function getCenter() {
@@ -1340,18 +1366,25 @@
       globeGroup.updateMatrixWorld(true);
       const mw = globeGroup.matrixWorld;
       const tmp = new THREE.Vector3(), nrm = new THREE.Vector3(), camDir = new THREE.Vector3();
-      const placed = [];
+      const boxes = [];
       const activeNo = S.spot ? S.spot.no : null;
-      const minGap = dist < 210 ? 78 : 98;
+      const isDesk = window.innerWidth >= 960;
+      const dockOpen = isDesk && !$('briefing-dock').classList.contains('collapsed');
 
-      // Active spot prioritized first, then other spots
+      // UI safe bounds so floating globe labels never collide with dock, top pills, zoom rail, or legend
+      const safeL = dockOpen ? 430 : 14;
+      const safeR = cssW - (isDesk ? 74 : 62);
+      const safeT = isDesk ? 72 : 126;
+      const safeB = cssH - (isDesk ? 116 : (S.snap === 'half' ? Math.round(cssH * 0.50) : 134));
+      const topRightGuard = isDesk ? { x0: cssW - 350, y1: 68 } : { x0: cssW - 165, y1: 235 };
+
       const list = S.spots.length ? S.spots : [];
       const proj = (lat, lon, alt = 0.6) => {
         tmp.copy(latLon2Vec(lat, lon, R + alt)).applyMatrix4(mw);
         nrm.copy(tmp).normalize();
         camDir.copy(camera.position).sub(tmp).normalize();
         const front = nrm.dot(camDir);
-        if (front <= 0.14) return null;
+        if (front <= 0.16) return null;
         tmp.project(camera);
         if (tmp.z > 1) return null;
         return { x: (tmp.x * 0.5 + 0.5) * cssW, y: (-tmp.y * 0.5 + 0.5) * cssH, front };
@@ -1385,8 +1418,9 @@
         }
       }
 
-      // 2) Draw all visible front-hemisphere dive/surf spot dots + non-overlapping labels
+      // 2) Draw all visible front-hemisphere dive/surf spot dots + prioritize center-facing labels
       const labelCands = [];
+      const dotR = (dist / pScale) < 235 ? 3.0 : 2.2;
       for (let i = 0; i < list.length; i++) {
         const sp = list[i];
         const p = proj(sp.lat, sp.lon, 0.6);
@@ -1397,25 +1431,41 @@
           labelCands.unshift({ sp, x: p.x, y: p.y, front: 2, isAct: true });
         } else {
           ovCtx.beginPath();
-          ovCtx.arc(p.x, p.y, dist < 210 ? 3.2 : 2.3, 0, Math.PI * 2);
+          ovCtx.arc(p.x, p.y, dotR, 0, Math.PI * 2);
           ovCtx.fillStyle = 'rgba(56, 189, 248, 0.88)';
           ovCtx.fill();
           ovCtx.strokeStyle = 'rgba(6, 13, 24, 0.85)';
           ovCtx.lineWidth = 1;
           ovCtx.stroke();
-          if (p.front > 0.42) labelCands.push({ sp, x: p.x, y: p.y, front: p.front, isAct: false });
+          if (p.front > 0.45) labelCands.push({ sp, x: p.x, y: p.y, front: p.front, isAct: false });
         }
       }
 
-      // Active spot halo + crisp floating labels (zero overlap)
-      ovCtx.font = '600 11.5px Pretendard, Inter, sans-serif';
+      // Active spot halo + strict AABB non-overlapping floating labels within UI safe margins
+      const maxLbl = isDesk ? 14 : 7;
+      ovCtx.font = isDesk ? '600 11.5px Pretendard, Inter, sans-serif' : '600 11px Pretendard, Inter, sans-serif';
       ovCtx.textAlign = 'left'; ovCtx.textBaseline = 'middle';
       let shown = 0;
       for (const c of labelCands) {
-        if (!c.isAct && shown >= 16) break;
-        if (!c.isAct && placed.some(q => Math.abs(q.x - c.x) < minGap && Math.abs(q.y - c.y) < 26)) continue;
-        placed.push(c);
-        if (!c.isAct) shown++;
+        if (!c.isAct && shown >= maxLbl) break;
+        const raw = spotName(c.sp);
+        const txt = raw.length > 13 ? raw.slice(0, 12).trim() + '…' : raw;
+        const tw = ovCtx.measureText(txt).width;
+        const bw = tw + 12, bh = 20;
+        let bx = c.x + 9, by = c.y - 10;
+        // Flip label to left of dot if placing right would clip near right edge
+        if (bx + bw > safeR) bx = c.x - bw - 9;
+
+        if (!c.isAct) {
+          if (bx < safeL || bx + bw > safeR || by < safeT || by + bh > safeB) continue;
+          if (bx + bw > topRightGuard.x0 && by < topRightGuard.y1) continue;
+          if (!isDesk && bx < 126 && by < 252) continue; // mobile left layer pills
+          const overlaps = boxes.some(b => bx < b.x + b.w + 10 && bx + bw + 10 > b.x && by < b.y + b.h + 8 && by + bh + 8 > b.y);
+          if (overlaps) continue;
+          shown++;
+        }
+        boxes.push({ x: bx, y: by, w: bw, h: bh });
+
         if (c.isAct) {
           ovCtx.beginPath();
           ovCtx.arc(c.x, c.y, 11, 0, Math.PI * 2);
@@ -1429,10 +1479,7 @@
           ovCtx.lineWidth = 1.8;
           ovCtx.stroke();
         }
-        const txt = spotName(c.sp);
-        const tw = ovCtx.measureText(txt).width;
-        const bx = c.x + 9, by = c.y - 10, bw = tw + 12, bh = 20;
-        ovCtx.fillStyle = c.isAct ? 'rgba(12, 45, 68, 0.94)' : 'rgba(9, 18, 32, 0.84)';
+        ovCtx.fillStyle = c.isAct ? 'rgba(12, 45, 68, 0.94)' : 'rgba(9, 18, 32, 0.86)';
         ovCtx.strokeStyle = c.isAct ? 'rgba(56, 189, 248, 0.65)' : 'rgba(148, 173, 199, 0.25)';
         ovCtx.lineWidth = 1;
         ovCtx.beginPath();
@@ -1443,26 +1490,34 @@
       }
     }
 
-    function tick() {
+    function tick(ts) {
       if (!running) return;
       rafId = requestAnimationFrame(tick);
+      const now = ts || performance.now();
+      const dt = lastTs ? clamp((now - lastTs) / 1000, 0.008, 0.08) : 0.016;
+      lastTs = now;
+      const L = lim();
+
       if (!isDragging) {
-        targetRx = clamp(targetRx + velX, -82 * DEG, 82 * DEG);
-        targetRy += velY;
-        velX *= 0.90; velY *= 0.90;
+        const damp = Math.pow(0.90, dt * 60);
+        targetRx = clamp(targetRx + velX * dt * 60, -82 * DEG, 82 * DEG);
+        targetRy += velY * dt * 60;
+        velX *= damp; velY *= damp;
         if (Math.abs(velX) < 1e-5) velX = 0;
         if (Math.abs(velY) < 1e-5) velY = 0;
       }
-      rx += (targetRx - rx) * 0.22;
-      ry += (targetRy - ry) * 0.22;
-      dist += (targetDist - dist) * 0.18;
+      const rotK = 1 - Math.exp(-dt * 14);
+      const zoomK = 1 - Math.exp(-dt * 12);
+      rx += (targetRx - rx) * rotK;
+      ry += (targetRy - ry) * rotK;
+      dist += (targetDist - dist) * zoomK;
       globeGroup.rotation.set(rx, ry, 0);
       camera.position.z = dist;
       renderer.render(scene, camera);
       drawOverlay();
 
       // Seamless automatic transition back to Flat Satellite/Bathymetry map when zooming in!
-      if (dist <= EXIT_D && targetDist <= EXIT_D && Date.now() > exitGuardUntil) {
+      if (targetDist <= L.exit && dist <= L.exit + 8 * pScale && Date.now() > exitGuardUntil) {
         const ctr = getCenter();
         exitGlobeMode(ctr.lat, ctr.lon, 7);
       }
@@ -1486,7 +1541,7 @@
         }
         const dx = e.clientX - px0, dy = e.clientY - py0;
         if (Math.hypot(dx, dy) > 4) dragMoved = true;
-        const sens = (dist / 260) * 0.0052;
+        const sens = (dist / (260 * pScale)) * 0.0052;
         velY = dx * sens; velX = dy * sens;
         targetRy += velY;
         targetRx = clamp(targetRx + velX, -82 * DEG, 82 * DEG);
@@ -1507,8 +1562,9 @@
       stage.addEventListener('wheel', (e) => {
         if (S.viewMode !== 'globe') return;
         e.preventDefault();
-        const factor = e.deltaY > 0 ? 1.12 : 0.89;
-        targetDist = clamp(targetDist * factor, MIN_D, MAX_D);
+        const L = lim();
+        const factor = e.deltaY > 0 ? 1.12 : 0.88;
+        targetDist = clamp(targetDist * factor, L.min, L.max);
       }, { passive: false });
       // Touch 2-finger pinch zoom on mobile
       stage.addEventListener('touchstart', (e) => {
@@ -1520,27 +1576,29 @@
       }, { passive: true });
       stage.addEventListener('touchmove', (e) => {
         if (S.viewMode === 'globe' && e.touches.length === 2 && pinch0 > 0) {
+          const L = lim();
           const cur = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-          targetDist = clamp(pinchD0 * (pinch0 / Math.max(20, cur)), MIN_D, MAX_D);
+          targetDist = clamp(pinchD0 * (pinch0 / Math.max(20, cur)), L.min, L.max);
         }
       }, { passive: true });
     }
 
     return {
-      show(lat, lon, startDist = ENTER_D) {
+      show(lat, lon, startBaseDist = BASE_ENTER_D) {
         init();
         if (!inited) return;
-        setCenter(lat, lon, startDist);
         resize();
+        setCenter(lat, lon, startBaseDist);
         if (sstMesh) sstMesh.visible = !!S.layers.sst;
-        if (!running) { running = true; tick(); }
+        if (!running) { running = true; lastTs = 0; tick(performance.now()); }
       },
       hide() {
         running = false;
         if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       },
       zoomBy(mult) {
-        targetDist = clamp(targetDist * mult, MIN_D, MAX_D);
+        const L = lim();
+        targetDist = clamp(targetDist * mult, L.min, L.max);
       },
       setSstVisible(on) { if (sstMesh) sstMesh.visible = !!on; },
       resize,
@@ -1548,6 +1606,8 @@
       getCenter
     };
   })();
+
+  let flatTargetZ = null;
 
   function updateViewModeUI() {
     const isGlobe = S.viewMode === 'globe';
@@ -1557,14 +1617,15 @@
     $('lbl-view-mode').textContent = isGlobe ? T().viewFlat : T().viewGlobe;
   }
 
-  function enterGlobeMode(lat, lon, startDist) {
+  function enterGlobeMode(lat, lon, startBaseDist) {
     if (S.viewMode === 'globe') return;
     S.viewMode = 'globe';
+    flatTargetZ = null;
     const c = map.getCenter();
     const la = Number.isFinite(lat) ? lat : c.lat;
     const lo = Number.isFinite(lon) ? lon : c.lng;
     updateViewModeUI();
-    GlobeCtrl.show(la, lo, startDist || 228);
+    GlobeCtrl.show(la, lo, startBaseDist || 278);
   }
 
   function exitGlobeMode(lat, lon, zoom = 7) {
@@ -1573,6 +1634,7 @@
     const la = Number.isFinite(lat) ? lat : ctr.lat;
     const lo = Number.isFinite(lon) ? lon : ctr.lon;
     S.viewMode = 'flat';
+    flatTargetZ = null;
     GlobeCtrl.hide();
     updateViewModeUI();
     map.setView([la, lo], Math.max(6, zoom), { animate: false });
@@ -1587,7 +1649,7 @@
 
   const toggleViewMode = () => {
     if (S.viewMode === 'globe') exitGlobeMode(undefined, undefined, 7);
-    else enterGlobeMode(undefined, undefined, 250);
+    else enterGlobeMode(undefined, undefined, 308);
   };
   $('btn-view-mode').onclick = toggleViewMode;
   $('btn-view-mobile').onclick = toggleViewMode;
@@ -1626,16 +1688,26 @@
     GlobeCtrl.updateCameraOffset();
   };
 
-  // Zoom (+ / - works seamlessly across BOTH Flat Map and 3D Globe!)
+  // Zoom (+ / - works seamlessly across BOTH Flat Map and 3D Globe, even on rapid clicks)
   $('btn-zoom-in').onclick = () => {
-    if (S.viewMode === 'globe') GlobeCtrl.zoomBy(0.76);
-    else map.zoomIn();
+    if (S.viewMode === 'globe') { GlobeCtrl.zoomBy(0.75); return; }
+    const cur = flatTargetZ != null ? flatTargetZ : Math.round(map.getZoom());
+    flatTargetZ = Math.min(18, cur + 1);
+    map.setZoom(flatTargetZ);
   };
   $('btn-zoom-out').onclick = () => {
-    if (S.viewMode === 'globe') GlobeCtrl.zoomBy(1.28);
-    else if (map.getZoom() <= 6) enterGlobeMode();
-    else map.zoomOut();
+    if (S.viewMode === 'globe') { GlobeCtrl.zoomBy(1.25); return; }
+    const cur = flatTargetZ != null ? flatTargetZ : Math.round(map.getZoom());
+    if (cur <= 6) { enterGlobeMode(); return; }
+    flatTargetZ = Math.max(5, cur - 1);
+    map.setZoom(flatTargetZ);
   };
+  $('map').addEventListener('wheel', (e) => {
+    if (S.viewMode === 'flat' && e.deltaY > 0 && map.getZoom() <= 5) {
+      e.preventDefault();
+      enterGlobeMode();
+    }
+  }, { passive: false });
 
   const toggleUnit = () => {
     S.unit = S.unit === 'C' ? 'F' : 'C';
@@ -1738,6 +1810,7 @@
     dock.classList.toggle('snap-peek', mode === 'peek');
     dock.classList.toggle('snap-half', mode === 'half');
     dock.classList.toggle('snap-full', mode === 'full');
+    GlobeCtrl.updateCameraOffset();
   }
 
   let dragStartY = 0, dragBaseY = 0, dragging = false;
@@ -1776,9 +1849,10 @@
   });
 
   // Map move/zoom hooks — auto-switch to 3D Globe when zoomed out to z<=5!
+  map.on('zoomend', () => { flatTargetZ = null; });
   map.on('moveend zoomend', () => {
     if (S.viewMode === 'flat' && map.getZoom() <= 5) {
-      enterGlobeMode(map.getCenter().lat, map.getCenter().lng, 224);
+      enterGlobeMode(map.getCenter().lat, map.getCenter().lng, 278);
       return;
     }
     renderSpotMarkers();

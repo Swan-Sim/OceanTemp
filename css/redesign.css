@@ -179,7 +179,7 @@ body.mode-globe #btn-view-mobile {
   #globe-sst-legend {
     right: 10px;
     bottom: auto;
-    top: calc(max(10px, env(safe-area-inset-top)) + 168px);
+    top: calc(max(10px, env(safe-area-inset-top)) + 198px);
     padding: 5px 8px;
   }
   .g-sst-bar { width: 72px; }

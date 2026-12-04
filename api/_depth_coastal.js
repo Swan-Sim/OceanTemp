@@ -852,7 +852,6 @@ function applyAcaShallow(g, acaPolys, opts = {}) {
     if (SD && SD[i]) continue; // OSM 해안선 육지 쪽은 절대 수심 굴착 금지
     const r = Math.floor(i / C), c = i - r * C;
     const ev = dem ? demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo) : null;
-    if (ev != null && ev >= 2.0) continue; // DEM +2m 이상 육지 보호
 
     const code = cls[i], cur = -v;
     const dc = DCoast ? DCoast[i] : Infinity;

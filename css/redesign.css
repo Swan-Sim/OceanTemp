@@ -166,9 +166,9 @@ body.mode-globe.sst-on #globe-sst-legend {
 }
 
 /* Mode-aware layer toggles */
-.globe-only { display: none; }
-body.mode-globe .globe-only { display: inline-flex; }
-body.mode-globe .flat-only { display: none; }
+.layer-toggle.globe-only { display: none; }
+body.mode-globe .layer-toggle.globe-only { display: inline-flex; }
+body.mode-globe .layer-toggle.flat-only { display: none; }
 body.mode-globe #btn-view-mode,
 body.mode-globe #btn-view-mobile {
   background: var(--surface-active);

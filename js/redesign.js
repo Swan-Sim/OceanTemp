@@ -1689,18 +1689,22 @@
   };
 
   // Zoom (+ / - works seamlessly across BOTH Flat Map and 3D Globe, even on rapid clicks)
+  let flatZTimer = null;
+  const resetFlatZSoon = () => { clearTimeout(flatZTimer); flatZTimer = setTimeout(() => { flatTargetZ = null; }, 480); };
   $('btn-zoom-in').onclick = () => {
-    if (S.viewMode === 'globe') { GlobeCtrl.zoomBy(0.75); return; }
+    if (S.viewMode === 'globe') { GlobeCtrl.zoomBy(0.74); return; }
     const cur = flatTargetZ != null ? flatTargetZ : Math.round(map.getZoom());
     flatTargetZ = Math.min(18, cur + 1);
     map.setZoom(flatTargetZ);
+    resetFlatZSoon();
   };
   $('btn-zoom-out').onclick = () => {
     if (S.viewMode === 'globe') { GlobeCtrl.zoomBy(1.25); return; }
     const cur = flatTargetZ != null ? flatTargetZ : Math.round(map.getZoom());
-    if (cur <= 6) { enterGlobeMode(); return; }
+    if (cur <= 6) { clearTimeout(flatZTimer); enterGlobeMode(); return; }
     flatTargetZ = Math.max(5, cur - 1);
     map.setZoom(flatTargetZ);
+    resetFlatZSoon();
   };
   $('map').addEventListener('wheel', (e) => {
     if (S.viewMode === 'flat' && e.deltaY > 0 && map.getZoom() <= 5) {
@@ -1849,7 +1853,7 @@
   });
 
   // Map move/zoom hooks — auto-switch to 3D Globe when zoomed out to z<=5!
-  map.on('zoomend', () => { flatTargetZ = null; });
+  map.on('zoomend', () => { if (flatTargetZ != null && Math.round(map.getZoom()) === flatTargetZ) flatTargetZ = null; });
   map.on('moveend zoomend', () => {
     if (S.viewMode === 'flat' && map.getZoom() <= 5) {
       enterGlobeMode(map.getCenter().lat, map.getCenter().lng, 278);

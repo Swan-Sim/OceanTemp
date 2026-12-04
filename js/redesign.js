@@ -621,9 +621,98 @@
     return { level, reason };
   }
 
-  // ── 6. Fetch Live Spot Telemetry (Open-Meteo Marine + Weather + Alerts + HYCOM) ──
+  // ── 6. Fetch Live Spot Telemetry (Same-Origin Cached Proxy + Direct Open-Meteo Fallback + HYCOM) ──
+  const fcCache = new Map();
+  const FC_TTL = 15 * 60 * 1000;
+
+  async function fetchJsonSafe(url, timeoutMs = 10000, retries = 1) {
+    let lastErr;
+    for (let i = 0; i <= retries; i++) {
+      const ac = new AbortController();
+      const tm = setTimeout(() => ac.abort(), timeoutMs);
+      try {
+        const r = await fetch(url, { signal: ac.signal });
+        clearTimeout(tm);
+        if (r.status === 429 || r.status >= 500) {
+          lastErr = new Error('HTTP ' + r.status);
+          if (i < retries) { await new Promise(w => setTimeout(w, 650 * (i + 1))); continue; }
+          throw lastErr;
+        }
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const j = await r.json();
+        if (j && j.error) throw new Error(j.reason || 'api error');
+        return j;
+      } catch (e) {
+        clearTimeout(tm);
+        lastErr = e;
+        if (i < retries) await new Promise(w => setTimeout(w, 450 * (i + 1)));
+      }
+    }
+    throw lastErr || new Error('fetch failed');
+  }
+
+  function readSessionFc(key) {
+    const mem = fcCache.get(key);
+    if (mem && Date.now() - mem.at < FC_TTL) return mem.data;
+    try {
+      const raw = sessionStorage.getItem('otemp.fc.' + key);
+      if (raw) {
+        const obj = JSON.parse(raw);
+        if (obj && Date.now() - obj.at < FC_TTL && (obj.data?.marine || obj.data?.weather)) {
+          fcCache.set(key, obj);
+          return obj.data;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function saveSessionFc(key, data) {
+    const ent = { at: Date.now(), data };
+    fcCache.set(key, ent);
+    try { sessionStorage.setItem('otemp.fc.' + key, JSON.stringify(ent)); } catch (_) {}
+  }
+
+  async function loadSpotForecast(lat, lon) {
+    const cLa = (Math.round(lat * 50) / 50).toFixed(2);
+    const cLo = (Math.round(lon * 50) / 50).toFixed(2);
+    const key = `${cLa}_${cLo}`;
+    const cached = readSessionFc(key);
+    if (cached) return cached;
+
+    // 1) Primary: Same-origin CDN-cached proxy (immune to CORS, adblockers, and user-IP Open-Meteo 429)
+    try {
+      const j = await fetchJsonSafe(`/api/world?_h=forecast&lat=${cLa}&lon=${cLo}`, 11000, 1);
+      if (j && j.ok && (j.marine?.hourly?.time?.length || j.weather?.hourly?.time?.length)) {
+        const out = { marine: j.marine || null, weather: j.weather || null };
+        saveSessionFc(key, out);
+        return out;
+      }
+    } catch (_) {}
+
+    // 2) Fallback: Direct Open-Meteo Marine + Weather (Promise.allSettled so partial data still renders)
+    const la = lat.toFixed(4), lo = lon.toFixed(4);
+    const marineUrl = `https://marine-api.open-meteo.com/v1/marine?latitude=${la}&longitude=${lo}&hourly=wave_height,wave_period,swell_wave_height,swell_wave_period,wind_wave_height,wind_wave_period,sea_surface_temperature,ocean_current_velocity,ocean_current_direction,sea_level_height_msl&past_days=1&forecast_days=3&timezone=auto`;
+    const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${la}&longitude=${lo}&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=ms&past_days=1&forecast_days=3&timezone=auto`;
+    const [ms, ws] = await Promise.allSettled([fetchJsonSafe(marineUrl, 10000, 1), fetchJsonSafe(weatherUrl, 10000, 1)]);
+    const marine = ms.status === 'fulfilled' ? ms.value : null;
+    const weather = ws.status === 'fulfilled' ? ws.value : null;
+    if (!marine?.hourly?.time?.length && !weather?.hourly?.time?.length) {
+      throw new Error('forecast unavailable');
+    }
+    const out = { marine, weather };
+    saveSessionFc(key, out);
+    return out;
+  }
+
+  function parseIsoLocalUtc(ts) {
+    if (!ts) return NaN;
+    return Date.parse(ts.length === 16 ? ts + ':00Z' : (ts.endsWith('Z') ? ts : ts + 'Z'));
+  }
+
   async function selectSpot(sp, opts = {}) {
     S.spot = sp;
+    S.hourly = null;
     S.hycom = null;
     S.alerts = [];
     S.visM = null;
@@ -631,6 +720,8 @@
     $('reopen-spot-name').textContent = spotName(sp);
     $('spot-region').textContent = [sp.country, `${sp.lat.toFixed(3)}°, ${sp.lon.toFixed(3)}°`].filter(Boolean).join(' · ');
     $('spot-src-txt').textContent = sp.network || 'Marine Model';
+    $('verdict-label').textContent = S.lang === 'ko' ? '분석 중' : 'Loading';
+    $('verdict-summary').textContent = S.lang === 'ko' ? '실시간 해양·기상 데이터를 불러오고 있습니다.' : 'Fetching live marine & weather telemetry...';
     updateFavBtn();
 
     if (opts.fly !== false) {
@@ -649,68 +740,20 @@
       history.replaceState(null, '', u);
     } catch (_) {}
 
-    // Parallel live fetches
     const la = sp.lat.toFixed(4), lo = sp.lon.toFixed(4);
-    const marineUrl = `https://marine-api.open-meteo.com/v1/marine?latitude=${la}&longitude=${lo}&hourly=wave_height,wave_period,swell_wave_height,swell_wave_period,wind_wave_height,wind_wave_period,sea_surface_temperature,ocean_current_velocity,ocean_current_direction,sea_level_height_msl&past_days=1&forecast_days=3&timezone=auto`;
-    const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${la}&longitude=${lo}&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=ms&past_days=1&forecast_days=3&timezone=auto`;
-
-    try {
-      const [m, w] = await Promise.all([
-        fetch(marineUrl).then(r => r.json()),
-        fetch(weatherUrl).then(r => r.json())
-      ]);
-      if (S.spot !== sp) return;
-      const times = (m.hourly && m.hourly.time) || [];
-      const mh = m.hourly || {}, wh = w.hourly || {};
-
-      // Compute mean sea level baseline for relative tide offset
-      const slVals = (mh.sea_level_height_msl || []).filter(v => Number.isFinite(v));
-      const slMean = slVals.length ? slVals.reduce((a, b) => a + b, 0) / slVals.length : 0;
-
-      // Determine current hour index in spot's local time using Open-Meteo utc_offset_seconds
-      const offSec = Number(m.utc_offset_seconds || 0);
-      const localNowMs = Date.now() + offSec * 1000;
-      let nowIdx = 0, bestDiff = Infinity;
-      const rows = times.map((ts, i) => {
-        const ms = Date.parse(ts + 'Z');
-        const df = Math.abs(ms - localNowMs);
-        if (df < bestDiff) { bestDiff = df; nowIdx = i; }
-        const phys = evalWaves({
-          wvH: mh.wave_height?.[i],
-          swH: mh.swell_wave_height?.[i],
-          swP: mh.swell_wave_period?.[i] || mh.wave_period?.[i] || 8,
-          chop: mh.wind_wave_height?.[i],
-          chopP: mh.wind_wave_period?.[i]
-        });
-        const sl = mh.sea_level_height_msl?.[i];
-        return {
-          ts,
-          date: ts.slice(5, 10).replace('-', '/'),
-          hh: ts.slice(11, 13),
-          temp: mh.sea_surface_temperature?.[i],
-          wind: wh.wind_speed_10m?.[i],
-          gust: wh.wind_gusts_10m?.[i],
-          wdir: wh.wind_direction_10m?.[i],
-          curSpeed: mh.ocean_current_velocity?.[i],
-          curDir: mh.ocean_current_direction?.[i],
-          tide: Number.isFinite(sl) ? +(sl - slMean).toFixed(2) : null,
-          ...phys
-        };
-      });
-
-      S.hourly = rows;
-      S.nowIdx = nowIdx;
-      S.selIdx = nowIdx;
-      renderAllTelemetry();
-    } catch (e) {
-      $('verdict-summary').textContent = S.lang === 'ko' ? '실시간 모델 응답 지연 — 잠시 후 다시 시도해 주세요.' : 'Forecast temporarily unavailable.';
-    }
 
     // Secondary background fetches: HYCOM 3D depth profile + marine alerts + visibility
     fetch(`/api/hycom?lat=${la}&lon=${lo}`).then(r => r.json()).then(j => {
       if (S.spot !== sp) return;
       S.hycom = j && j.ok ? j : null;
       renderDepthProfile();
+      // If primary forecast failed or is still empty, surface HYCOM temp so user never sees blank --°C
+      if (!S.hourly && S.hycom && Array.isArray(S.hycom.temps) && Number.isFinite(S.hycom.temps[0])) {
+        const t0 = S.hycom.temps[0];
+        $('kpi-temp').innerHTML = `${fmtTemp(t0)}<span class="kpi-unit">${tempUnit()}</span>`;
+        $('kpi-suit-tag').textContent = suitRec(t0);
+        $('peek-temp').textContent = fmtTemp(t0) + tempUnit();
+      }
     }).catch(() => {});
 
     fetch(`/api/storms?svc=alerts&lat=${la}&lon=${lo}`).then(r => r.json()).then(j => {
@@ -726,6 +769,76 @@
         renderHeroKPIs();
       }
     }).catch(() => {});
+
+    try {
+      const { marine: m, weather: w } = await loadSpotForecast(sp.lat, sp.lon);
+      if (S.spot !== sp) return;
+      const mh = (m && m.hourly) || {};
+      const wh = (w && w.hourly) || {};
+      const times = (Array.isArray(mh.time) && mh.time.length) ? mh.time : (Array.isArray(wh.time) ? wh.time : []);
+      if (!times.length) throw new Error('empty forecast');
+
+      // Align weather rows by timestamp if marine & weather time arrays differ
+      const wIdxMap = new Map();
+      if (Array.isArray(wh.time)) wh.time.forEach((t, idx) => wIdxMap.set(t, idx));
+
+      // Compute mean sea level baseline for relative tide offset
+      const slVals = (mh.sea_level_height_msl || []).filter(v => Number.isFinite(v));
+      const slMean = slVals.length ? slVals.reduce((a, b) => a + b, 0) / slVals.length : 0;
+
+      // Convert Open-Meteo ocean_current_velocity (usually km/h) cleanly to m/s
+      const curUnit = String((m && m.hourly_units && m.hourly_units.ocean_current_velocity) || 'km/h');
+      const curK = /m\/s/i.test(curUnit) ? 1 : /kn/i.test(curUnit) ? 0.514444 : 1 / 3.6;
+
+      // Determine current hour index in spot's local time using Open-Meteo utc_offset_seconds
+      const offSec = Number((m && m.utc_offset_seconds) || (w && w.utc_offset_seconds) || 0);
+      const localNowMs = Date.now() + offSec * 1000;
+      let nowIdx = 0, bestDiff = Infinity;
+      const rows = times.map((ts, i) => {
+        const ms = parseIsoLocalUtc(ts);
+        if (Number.isFinite(ms)) {
+          const df = Math.abs(ms - localNowMs);
+          if (df < bestDiff) { bestDiff = df; nowIdx = i; }
+        }
+        const wi = wIdxMap.has(ts) ? wIdxMap.get(ts) : i;
+        const phys = evalWaves({
+          wvH: mh.wave_height?.[i],
+          swH: mh.swell_wave_height?.[i],
+          swP: mh.swell_wave_period?.[i] || mh.wave_period?.[i] || 8,
+          chop: mh.wind_wave_height?.[i],
+          chopP: mh.wind_wave_period?.[i]
+        });
+        const sl = mh.sea_level_height_msl?.[i];
+        const rawCur = mh.ocean_current_velocity?.[i];
+        return {
+          ts,
+          date: ts.slice(5, 10).replace('-', '/'),
+          hh: ts.slice(11, 13),
+          temp: mh.sea_surface_temperature?.[i],
+          wind: wh.wind_speed_10m?.[wi],
+          gust: wh.wind_gusts_10m?.[wi],
+          wdir: wh.wind_direction_10m?.[wi],
+          curSpeed: Number.isFinite(rawCur) ? +(rawCur * curK).toFixed(3) : null,
+          curDir: mh.ocean_current_direction?.[i],
+          tide: Number.isFinite(sl) ? +(sl - slMean).toFixed(2) : null,
+          ...phys
+        };
+      });
+
+      S.hourly = rows;
+      S.nowIdx = nowIdx;
+      S.selIdx = nowIdx;
+      renderAllTelemetry();
+    } catch (e) {
+      if (S.spot !== sp) return;
+      $('verdict-label').textContent = S.lang === 'ko' ? '연결 지연' : 'Delayed';
+      $('verdict-summary').innerHTML = (S.lang === 'ko'
+        ? '실시간 모델 응답 지연 — '
+        : 'Forecast temporarily delayed — ')
+        + `<button type="button" id="btn-retry-fc" style="color:var(--accent-ocean);font-weight:700;text-decoration:underline">${S.lang === 'ko' ? '다시 시도' : 'Retry'}</button>`;
+      const rb = $('btn-retry-fc');
+      if (rb) rb.onclick = () => selectSpot(sp, { fly: false });
+    }
   }
 
   function renderAlertsBanner() {
@@ -802,7 +915,7 @@
   }
 
   function renderForecastTable() {
-    if (!S.hourly) return;
+    if (!S.hourly || !S.hourly.length) return;
     const start = Math.max(0, S.nowIdx - 6);
     const end = Math.min(S.hourly.length - 1, S.nowIdx + 54);
     const cols = [];
@@ -859,7 +972,7 @@
 
   function renderTideCurve() {
     const svg = $('tide-svg');
-    if (!S.hourly) return;
+    if (!S.hourly || !S.hourly.length) return;
     const s = Math.max(0, S.nowIdx - 6);
     const e = Math.min(S.hourly.length - 1, s + 47);
     const slice = S.hourly.slice(s, e + 1);
@@ -1271,6 +1384,14 @@
       if (!camera || !cssW || !cssH) return;
       const isDesk = window.innerWidth >= 960;
       const dockOpen = isDesk && !$('briefing-dock').classList.contains('collapsed');
+      const freeW = dockOpen ? Math.max(320, cssW - 416) : cssW;
+      const effAspect = freeW / Math.max(1, cssH);
+      const prevScale = pScale;
+      pScale = effAspect < 0.98 ? clamp(1.06 / effAspect, 1.0, 2.25) : 1.0;
+      if (prevScale > 0 && Math.abs(pScale - prevScale) > 0.01) {
+        const ratio = pScale / prevScale;
+        dist *= ratio; targetDist *= ratio;
+      }
       if (dockOpen) {
         camera.setViewOffset(cssW, cssH, -208, 0, cssW, cssH);
       } else if (!isDesk && S.snap === 'half') {
@@ -1287,16 +1408,9 @@
       const stage = $('globe-stage');
       cssW = stage.clientWidth || window.innerWidth;
       cssH = stage.clientHeight || window.innerHeight;
-      const aspect = cssW / Math.max(1, cssH);
-      const prevScale = pScale;
-      pScale = aspect < 0.95 ? clamp(1.06 / aspect, 1.0, 2.25) : 1.0;
-      if (prevScale > 0 && Math.abs(pScale - prevScale) > 0.01) {
-        const ratio = pScale / prevScale;
-        dist *= ratio; targetDist *= ratio;
-      }
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       renderer.setPixelRatio(dpr);
-      renderer.setSize(cssW, cssH, false);
+      renderer.setSize(cssW, cssH, true);
       ovCanvas.width = Math.round(cssW * dpr);
       ovCanvas.height = Math.round(cssH * dpr);
       ovCtx.setTransform(dpr, 0, 0, dpr, 0, 0);

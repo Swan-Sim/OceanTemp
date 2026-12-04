@@ -7,7 +7,8 @@ const H = {
   visibility: () => require('./_visibility'),
   track: () => require('./_track'),
   hycom: () => require('./_hycom'),
-  storms: () => require('./_storms') // [ADD] 태풍·허리케인
+  storms: () => require('./_storms'), // [ADD] 태풍·허리케인
+  forecast: () => require('./_forecast') // [ADD] 동일 출처 캐시 예보 폴백
 };
 module.exports = async function handler(req, res) {
   const k = String((req.query || {})._h || '');

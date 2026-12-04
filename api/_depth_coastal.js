@@ -447,14 +447,17 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
   const ST = new Float32Array(N).fill(0.45);
   for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
     const px = c * ax, py = r * ay, bx = Math.floor(px / B), by = Math.floor(py / B);
-    let best = Infinity, side = 0, bestIdx = -1;
+    let best = Infinity, side = 0, perp = 0, bestIdx = -1;
     for (let ix = bx - NB; ix <= bx + NB; ix++) for (let iy = by - NB; iy <= by + NB; iy++) {
       const L = bins.get(key(ix, iy)); if (!L) continue;
       for (const i of L) {
         const s = S[i], dx = s[2] - s[0], dy = s[3] - s[1], L2 = dx * dx + dy * dy || 1;
         const tt = Math.max(0, Math.min(1, ((px - s[0]) * dx + (py - s[1]) * dy) / L2));
         const d = Math.hypot(px - s[0] - dx * tt, py - s[1] - dy * tt);
-        if (d < best) { best = d; side = dx * (py - s[1]) - dy * (px - s[0]); bestIdx = i; }
+        const sd = dx * (py - s[1]) - dy * (px - s[0]), pp = Math.abs(sd) / Math.sqrt(L2);
+        // [FIX] 꼭짓점에서 거리가 같으면 더 수직인 조각으로 판단(곶·방파제 뾰족한 꼭짓점에서 바다 쪽으로 가짜 육지 스파이크 방지)
+        if (d < best - 0.5) { best = d; side = sd; perp = pp; bestIdx = i; }
+        else if (Math.abs(d - best) <= 0.5 && pp > perp) { if (d < best) best = d; side = sd; perp = pp; bestIdx = i; }
       }
     }
     const idx = r * C + c;
@@ -527,14 +530,19 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
   const dem = opts.dem || null;
   for (let i = 0; i < N; i++) {
     const v = g.z[i];
+    let ev = null;
     // 육지 고도(Terrarium DEM >= +4m)가 확실한 내륙에서 거친 GMRT 오차로 음수(바다)가 남은 가짜 내륙 등고선 제거
     if (dem && v != null && v < 0) {
       const r = Math.floor(i / C), c = i - r * C;
-      const ev = demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo);
+      ev = demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo);
       if (ev != null && ev >= 4) { g.z[i] = Math.max(2, Math.round(ev * 10) / 10); changed++; continue; }
     }
     const d = D[i]; if (!(d < FAR1)) continue;
-    if (SD[i] && d < searchMax) { if (v == null || v < 0) { g.z[i] = 2; changed++; } continue; }
+    if (SD[i] && d < searchMax) {
+      // 깊은 외해(-15m 이심·해안 120m 밖·육지 DEM 1.5m 미만)는 잘못된 OSM 해안선 조각이 있어도 절대 육지로 덮어쓰지 않음
+      if (v == null || (v < 0 && (v >= -15 || d < 120 || (ev != null && ev >= 1.5)))) { g.z[i] = 2; changed++; }
+      continue;
+    }
     if (v == null || v >= 0) { if (d < SHORE_W) { g.z[i] = -Math.max(0.5, 10 * d / SHORE_W); changed++; } continue; }
     const o = -v, s = ST[i];
     // 완만(비치) 곡선: 모래 해변은 벽 없이 부드럽게 깊어짐

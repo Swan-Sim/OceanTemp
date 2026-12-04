@@ -9,7 +9,8 @@
     act: 'dive',         // dive | free | snork | surf
     tab: 'forecast',     // forecast | depth | season | shops
     stepH: 3,            // 3 | 1
-    layers: { depth: true, current: true, shops: false, storms: true },
+    viewMode: 'flat',    // flat (z>=6) | globe (z<=5)
+    layers: { depth: true, current: true, shops: false, storms: true, sst: true },
     spots: [],
     shops: [],
     storms: { storms: [], marine: [] },
@@ -33,7 +34,8 @@
       quickSpots: '인기 다이빙 · 서핑 지역',
       acts: { dive: '다이빙', free: '프리다이빙', snork: '스노클', surf: '서핑' },
       tabs: { forecast: '예보', depth: '수심·수온', season: '연간', shops: '샵·정보' },
-      layers: { depth: '수심도', cur: '조류', shops: '샵', storms: '특보' },
+      layers: { depth: '수심도', cur: '조류', shops: '샵', storms: '특보', sst: '수온 지도' },
+      viewGlobe: '지구본', viewFlat: '평면 지도',
       legacy: '기존 화면',
       kTemp: '표층 수온', kWave: '수면 · 해안 쇄파', kWind: '바람 · 시야', kTide: '조석 · 조류',
       fcHint: '시간 칸을 누르면 지도 <strong>조석 보정 수심</strong>이 연동됩니다',
@@ -50,7 +52,8 @@
       quickSpots: 'Popular Dive & Surf Regions',
       acts: { dive: 'Scuba', free: 'Freedive', snork: 'Snorkel', surf: 'Surf' },
       tabs: { forecast: 'Forecast', depth: 'Depth', season: 'Seasonal', shops: 'Shops' },
-      layers: { depth: 'Bathymetry', cur: 'Currents', shops: 'Shops', storms: 'Alerts' },
+      layers: { depth: 'Bathymetry', cur: 'Currents', shops: 'Shops', storms: 'Alerts', sst: 'SST Map' },
+      viewGlobe: '3D Globe', viewFlat: 'Flat Map',
       legacy: 'Classic UI',
       kTemp: 'Surface Temp', kWave: 'Surface · Surf Break', kWind: 'Wind · Visibility', kTide: 'Tide · Current',
       fcHint: 'Tap any hour to preview <strong>tide-adjusted depth</strong> on the chart',
@@ -85,12 +88,12 @@
     return c >= 27 ? '래시가드·2mm' : c >= 24 ? '3mm 슈트' : c >= 20 ? '5mm 슈트' : c >= 15 ? '7mm 슈트' : '드라이슈트';
   };
 
-  // ── 1. Leaflet Map Initialization (Instant, Zero BIOS Delay) ──
+  // ── 1. Leaflet Map Initialization (Instant, Zero BIOS Delay; hands off to 3D Globe at z<=5) ──
   const map = L.map('map', {
     center: [9.961, 123.366],
     zoom: 14,
     zoomControl: false,
-    minZoom: 3,
+    minZoom: 5,
     maxZoom: 18,
     preferCanvas: true
   });
@@ -631,7 +634,8 @@
     updateFavBtn();
 
     if (opts.fly !== false) {
-      map.flyTo([sp.lat, sp.lon], Math.max(map.getZoom(), 14), { duration: 0.65 });
+      if (S.viewMode === 'globe') exitGlobeMode(sp.lat, sp.lon, 14);
+      else map.flyTo([sp.lat, sp.lon], Math.max(map.getZoom(), 14), { duration: 0.65 });
     }
     renderSpotMarkers();
     renderNearbyShops();
@@ -1143,42 +1147,502 @@
     };
   });
 
+  // ── 11B. 3D Globe Controller (Eliminates High-Latitude / Polar Mercator Distortion on Zoom-Out) ──
+  const GlobeCtrl = (() => {
+    const R = 100, DEG = Math.PI / 180;
+    const MIN_D = 152, EXIT_D = 162, ENTER_D = 228, MAX_D = 380;
+    let inited = false, rafId = 0, running = false;
+    let renderer, scene, camera, globeGroup, sstMesh, sstLoaded = false;
+    let ovCanvas, ovCtx, cssW = 0, cssH = 0;
+    let rx = 0.25, ry = -3.7, targetRx = 0.25, targetRy = -3.7;
+    let velX = 0, velY = 0, dist = ENTER_D, targetDist = ENTER_D;
+    let isDragging = false, dragMoved = false, px0 = 0, py0 = 0, pinch0 = 0, pinchD0 = ENTER_D;
+    let hitDots = [], exitGuardUntil = 0;
+
+    function latLon2Vec(lat, lon, r) {
+      const phi = (90 - lat) * DEG, theta = (lon + 180) * DEG;
+      return new THREE.Vector3(-r * Math.sin(phi) * Math.cos(theta), r * Math.cos(phi), r * Math.sin(phi) * Math.sin(theta));
+    }
+
+    function sstRgb(c) {
+      const stops = [
+        [0, 147, 197, 253], [6, 37, 99, 235], [13, 13, 148, 136],
+        [19, 34, 197, 94], [24, 250, 204, 21], [28, 249, 115, 22], [32, 220, 38, 38]
+      ];
+      if (c <= stops[0][0]) return stops[0].slice(1);
+      for (let i = 1; i < stops.length; i++) {
+        if (c <= stops[i][0]) {
+          const a = stops[i - 1], b = stops[i], t = (c - a[0]) / (b[0] - a[0]);
+          return [
+            Math.round(a[1] + (b[1] - a[1]) * t),
+            Math.round(a[2] + (b[2] - a[2]) * t),
+            Math.round(a[3] + (b[3] - a[3]) * t)
+          ];
+        }
+      }
+      return stops[stops.length - 1].slice(1);
+    }
+
+    function loadSstOverlay() {
+      if (sstLoaded || !globeGroup) return;
+      sstLoaded = true;
+      fetch('/api/sst').then(r => r.json()).then(g => {
+        if (!g || !Array.isArray(g.v) || !g.w || !g.h) return;
+        const cv = document.createElement('canvas');
+        cv.width = g.w; cv.height = g.h;
+        const ctx = cv.getContext('2d');
+        const img = ctx.createImageData(g.w, g.h);
+        const d = img.data, sc = g.scale || 1;
+        for (let i = 0; i < g.v.length; i++) {
+          const raw = g.v[i];
+          if (raw == null || !Number.isFinite(raw)) continue;
+          const [r2, g2, b2] = sstRgb(raw * sc);
+          d[i * 4] = r2; d[i * 4 + 1] = g2; d[i * 4 + 2] = b2; d[i * 4 + 3] = 148;
+        }
+        ctx.putImageData(img, 0, 0);
+        const tex = new THREE.CanvasTexture(cv);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.needsUpdate = true;
+        sstMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(R + 0.45, 64, 64),
+          new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.72, depthWrite: false })
+        );
+        sstMesh.visible = !!S.layers.sst;
+        globeGroup.add(sstMesh);
+      }).catch(() => {});
+    }
+
+    function buildGraticule() {
+      const pts = [];
+      for (let lat = -60; lat <= 60; lat += 30) {
+        for (let lon = -180; lon < 180; lon += 4) {
+          pts.push(latLon2Vec(lat, lon, R + 0.28), latLon2Vec(lat, lon + 4, R + 0.28));
+        }
+      }
+      for (let lon = -180; lon < 180; lon += 30) {
+        for (let lat = -84; lat < 84; lat += 4) {
+          pts.push(latLon2Vec(lat, lon, R + 0.28), latLon2Vec(lat + 4, lon, R + 0.28));
+        }
+      }
+      const geom = new THREE.BufferGeometry().setFromPoints(pts);
+      return new THREE.LineSegments(geom, new THREE.LineBasicMaterial({ color: 0x94adc7, transparent: true, opacity: 0.14 }));
+    }
+
+    function buildAtmosphere() {
+      return new THREE.Mesh(
+        new THREE.SphereGeometry(R + 4.8, 64, 64),
+        new THREE.ShaderMaterial({
+          side: THREE.BackSide,
+          transparent: true,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          vertexShader: `varying vec3 vN; void main(){ vN = normalize(normalMatrix * normal); gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+          fragmentShader: `varying vec3 vN; void main(){ float i = pow(0.66 - dot(vN, vec3(0.0, 0.0, 1.0)), 3.2); gl_FragColor = vec4(0.22, 0.74, 0.97, clamp(i * 0.75, 0.0, 0.75)); }`
+        })
+      );
+    }
+
+    function buildStars() {
+      const pos = new Float32Array(700 * 3);
+      for (let i = 0; i < 700; i++) {
+        const u = Math.random(), v = Math.random();
+        const th = u * Math.PI * 2, ph = Math.acos(2 * v - 1), rr = 720 + Math.random() * 220;
+        pos[i * 3] = rr * Math.sin(ph) * Math.cos(th);
+        pos[i * 3 + 1] = rr * Math.cos(ph);
+        pos[i * 3 + 2] = rr * Math.sin(ph) * Math.sin(th);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      return new THREE.Points(g, new THREE.PointsMaterial({ color: 0xdbeafe, size: 1.5, transparent: true, opacity: 0.48 }));
+    }
+
+    function updateCameraOffset() {
+      if (!camera || !cssW || !cssH) return;
+      const dockOpen = window.innerWidth >= 960 && !$('briefing-dock').classList.contains('collapsed');
+      if (dockOpen) camera.setViewOffset(cssW, cssH, -195, 0, cssW, cssH);
+      else camera.clearViewOffset();
+      camera.aspect = cssW / Math.max(1, cssH);
+      camera.updateProjectionMatrix();
+    }
+
+    function resize() {
+      if (!inited) return;
+      const stage = $('globe-stage');
+      cssW = stage.clientWidth || window.innerWidth;
+      cssH = stage.clientHeight || window.innerHeight;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      renderer.setPixelRatio(dpr);
+      renderer.setSize(cssW, cssH, false);
+      ovCanvas.width = Math.round(cssW * dpr);
+      ovCanvas.height = Math.round(cssH * dpr);
+      ovCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      updateCameraOffset();
+    }
+
+    function init() {
+      if (inited || typeof THREE === 'undefined') return;
+      inited = true;
+      const host = $('globe-webgl');
+      ovCanvas = $('globe-overlay');
+      ovCtx = ovCanvas.getContext('2d');
+
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(42, 1, 1, 2000);
+      camera.position.set(0, 0, dist);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      host.appendChild(renderer.domElement);
+
+      scene.add(new THREE.AmbientLight(0xffffff, 1.05));
+      const sun = new THREE.DirectionalLight(0xe0f2fe, 0.65);
+      sun.position.set(220, 140, 260);
+      scene.add(sun);
+      scene.add(buildStars());
+
+      globeGroup = new THREE.Group();
+      globeGroup.rotation.order = 'XYZ';
+      scene.add(globeGroup);
+
+      const earthTex = new THREE.TextureLoader().load('https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg');
+      earthTex.colorSpace = THREE.SRGBColorSpace;
+      const earth = new THREE.Mesh(
+        new THREE.SphereGeometry(R, 64, 64),
+        new THREE.MeshPhongMaterial({ map: earthTex, shininess: 14, specular: new THREE.Color(0x1e3a5f) })
+      );
+      globeGroup.add(earth);
+      globeGroup.add(buildGraticule());
+      scene.add(buildAtmosphere());
+
+      loadSstOverlay();
+      resize();
+      bindEvents();
+    }
+
+    function setCenter(lat, lon, startDist) {
+      rx = targetRx = clamp(lat, -82, 82) * DEG;
+      ry = targetRy = -(lon + 90) * DEG;
+      velX = velY = 0;
+      if (startDist) { dist = targetDist = clamp(startDist, MIN_D, MAX_D); }
+      exitGuardUntil = Date.now() + 420;
+    }
+
+    function getCenter() {
+      const lat = clamp(rx / DEG, -82, 82);
+      const lon = (((-(ry / DEG) - 90) % 360) + 540) % 360 - 180;
+      return { lat, lon };
+    }
+
+    function drawOverlay() {
+      if (!ovCtx || !globeGroup) return;
+      ovCtx.clearRect(0, 0, cssW, cssH);
+      hitDots = [];
+      globeGroup.updateMatrixWorld(true);
+      const mw = globeGroup.matrixWorld;
+      const tmp = new THREE.Vector3(), nrm = new THREE.Vector3(), camDir = new THREE.Vector3();
+      const placed = [];
+      const activeNo = S.spot ? S.spot.no : null;
+      const minGap = dist < 210 ? 78 : 98;
+
+      // Active spot prioritized first, then other spots
+      const list = S.spots.length ? S.spots : [];
+      const proj = (lat, lon, alt = 0.6) => {
+        tmp.copy(latLon2Vec(lat, lon, R + alt)).applyMatrix4(mw);
+        nrm.copy(tmp).normalize();
+        camDir.copy(camera.position).sub(tmp).normalize();
+        const front = nrm.dot(camDir);
+        if (front <= 0.14) return null;
+        tmp.project(camera);
+        if (tmp.z > 1) return null;
+        return { x: (tmp.x * 0.5 + 0.5) * cssW, y: (-tmp.y * 0.5 + 0.5) * cssH, front };
+      };
+
+      // 1) Draw active typhoon tracks & cyclone badges if storms layer ON
+      if (S.layers.storms && Array.isArray(S.storms.storms)) {
+        for (const st of S.storms.storms) {
+          if (Array.isArray(st.track) && st.track.length > 1) {
+            ovCtx.beginPath();
+            let started = false;
+            for (const tp of st.track) {
+              const p = proj(tp.lat, tp.lon, 1.0);
+              if (!p) { started = false; continue; }
+              if (!started) { ovCtx.moveTo(p.x, p.y); started = true; } else ovCtx.lineTo(p.x, p.y);
+            }
+            ovCtx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+            ovCtx.lineWidth = 2;
+            ovCtx.setLineDash([4, 4]);
+            ovCtx.stroke();
+            ovCtx.setLineDash([]);
+          }
+          if (Number.isFinite(st.lat) && Number.isFinite(st.lon)) {
+            const p = proj(st.lat, st.lon, 1.2);
+            if (p) {
+              ovCtx.font = '18px sans-serif';
+              ovCtx.textAlign = 'center'; ovCtx.textBaseline = 'middle';
+              ovCtx.fillText('🌀', p.x, p.y);
+            }
+          }
+        }
+      }
+
+      // 2) Draw all visible front-hemisphere dive/surf spot dots + non-overlapping labels
+      const labelCands = [];
+      for (let i = 0; i < list.length; i++) {
+        const sp = list[i];
+        const p = proj(sp.lat, sp.lon, 0.6);
+        if (!p) continue;
+        const isAct = sp.no === activeNo;
+        hitDots.push({ sp, x: p.x, y: p.y, isAct });
+        if (isAct) {
+          labelCands.unshift({ sp, x: p.x, y: p.y, front: 2, isAct: true });
+        } else {
+          ovCtx.beginPath();
+          ovCtx.arc(p.x, p.y, dist < 210 ? 3.2 : 2.3, 0, Math.PI * 2);
+          ovCtx.fillStyle = 'rgba(56, 189, 248, 0.88)';
+          ovCtx.fill();
+          ovCtx.strokeStyle = 'rgba(6, 13, 24, 0.85)';
+          ovCtx.lineWidth = 1;
+          ovCtx.stroke();
+          if (p.front > 0.42) labelCands.push({ sp, x: p.x, y: p.y, front: p.front, isAct: false });
+        }
+      }
+
+      // Active spot halo + crisp floating labels (zero overlap)
+      ovCtx.font = '600 11.5px Pretendard, Inter, sans-serif';
+      ovCtx.textAlign = 'left'; ovCtx.textBaseline = 'middle';
+      let shown = 0;
+      for (const c of labelCands) {
+        if (!c.isAct && shown >= 16) break;
+        if (!c.isAct && placed.some(q => Math.abs(q.x - c.x) < minGap && Math.abs(q.y - c.y) < 26)) continue;
+        placed.push(c);
+        if (!c.isAct) shown++;
+        if (c.isAct) {
+          ovCtx.beginPath();
+          ovCtx.arc(c.x, c.y, 11, 0, Math.PI * 2);
+          ovCtx.fillStyle = 'rgba(52, 211, 153, 0.28)';
+          ovCtx.fill();
+          ovCtx.beginPath();
+          ovCtx.arc(c.x, c.y, 5.2, 0, Math.PI * 2);
+          ovCtx.fillStyle = '#34d399';
+          ovCtx.fill();
+          ovCtx.strokeStyle = '#ffffff';
+          ovCtx.lineWidth = 1.8;
+          ovCtx.stroke();
+        }
+        const txt = spotName(c.sp);
+        const tw = ovCtx.measureText(txt).width;
+        const bx = c.x + 9, by = c.y - 10, bw = tw + 12, bh = 20;
+        ovCtx.fillStyle = c.isAct ? 'rgba(12, 45, 68, 0.94)' : 'rgba(9, 18, 32, 0.84)';
+        ovCtx.strokeStyle = c.isAct ? 'rgba(56, 189, 248, 0.65)' : 'rgba(148, 173, 199, 0.25)';
+        ovCtx.lineWidth = 1;
+        ovCtx.beginPath();
+        ovCtx.roundRect(bx, by, bw, bh, 6);
+        ovCtx.fill(); ovCtx.stroke();
+        ovCtx.fillStyle = c.isAct ? '#ffffff' : '#e2edf8';
+        ovCtx.fillText(txt, bx + 6, c.y + 0.5);
+      }
+    }
+
+    function tick() {
+      if (!running) return;
+      rafId = requestAnimationFrame(tick);
+      if (!isDragging) {
+        targetRx = clamp(targetRx + velX, -82 * DEG, 82 * DEG);
+        targetRy += velY;
+        velX *= 0.90; velY *= 0.90;
+        if (Math.abs(velX) < 1e-5) velX = 0;
+        if (Math.abs(velY) < 1e-5) velY = 0;
+      }
+      rx += (targetRx - rx) * 0.22;
+      ry += (targetRy - ry) * 0.22;
+      dist += (targetDist - dist) * 0.18;
+      globeGroup.rotation.set(rx, ry, 0);
+      camera.position.z = dist;
+      renderer.render(scene, camera);
+      drawOverlay();
+
+      // Seamless automatic transition back to Flat Satellite/Bathymetry map when zooming in!
+      if (dist <= EXIT_D && targetDist <= EXIT_D && Date.now() > exitGuardUntil) {
+        const ctr = getCenter();
+        exitGlobeMode(ctr.lat, ctr.lon, 7);
+      }
+    }
+
+    function bindEvents() {
+      const stage = $('globe-stage');
+      stage.addEventListener('pointerdown', (e) => {
+        if (S.viewMode !== 'globe') return;
+        isDragging = true; dragMoved = false;
+        px0 = e.clientX; py0 = e.clientY;
+        velX = velY = 0;
+        stage.setPointerCapture(e.pointerId);
+      });
+      stage.addEventListener('pointermove', (e) => {
+        if (S.viewMode !== 'globe') return;
+        if (!isDragging) {
+          const hit = hitDots.some(h => Math.hypot(h.x - e.clientX, h.y - e.clientY) <= 13);
+          stage.style.cursor = hit ? 'pointer' : 'grab';
+          return;
+        }
+        const dx = e.clientX - px0, dy = e.clientY - py0;
+        if (Math.hypot(dx, dy) > 4) dragMoved = true;
+        const sens = (dist / 260) * 0.0052;
+        velY = dx * sens; velX = dy * sens;
+        targetRy += velY;
+        targetRx = clamp(targetRx + velX, -82 * DEG, 82 * DEG);
+        px0 = e.clientX; py0 = e.clientY;
+      });
+      stage.addEventListener('pointerup', (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        if (!dragMoved) {
+          let best = null, bd = 16;
+          for (const h of hitDots) {
+            const d = Math.hypot(h.x - e.clientX, h.y - e.clientY);
+            if (d < bd) { bd = d; best = h.sp; }
+          }
+          if (best) selectSpot(best, { fly: true });
+        }
+      });
+      stage.addEventListener('wheel', (e) => {
+        if (S.viewMode !== 'globe') return;
+        e.preventDefault();
+        const factor = e.deltaY > 0 ? 1.12 : 0.89;
+        targetDist = clamp(targetDist * factor, MIN_D, MAX_D);
+      }, { passive: false });
+      // Touch 2-finger pinch zoom on mobile
+      stage.addEventListener('touchstart', (e) => {
+        if (S.viewMode === 'globe' && e.touches.length === 2) {
+          isDragging = false;
+          pinch0 = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+          pinchD0 = targetDist;
+        }
+      }, { passive: true });
+      stage.addEventListener('touchmove', (e) => {
+        if (S.viewMode === 'globe' && e.touches.length === 2 && pinch0 > 0) {
+          const cur = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+          targetDist = clamp(pinchD0 * (pinch0 / Math.max(20, cur)), MIN_D, MAX_D);
+        }
+      }, { passive: true });
+    }
+
+    return {
+      show(lat, lon, startDist = ENTER_D) {
+        init();
+        if (!inited) return;
+        setCenter(lat, lon, startDist);
+        resize();
+        if (sstMesh) sstMesh.visible = !!S.layers.sst;
+        if (!running) { running = true; tick(); }
+      },
+      hide() {
+        running = false;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      },
+      zoomBy(mult) {
+        targetDist = clamp(targetDist * mult, MIN_D, MAX_D);
+      },
+      setSstVisible(on) { if (sstMesh) sstMesh.visible = !!on; },
+      resize,
+      updateCameraOffset,
+      getCenter
+    };
+  })();
+
+  function updateViewModeUI() {
+    const isGlobe = S.viewMode === 'globe';
+    document.body.classList.toggle('mode-globe', isGlobe);
+    document.body.classList.toggle('sst-on', !!S.layers.sst);
+    $('globe-stage').setAttribute('aria-hidden', String(!isGlobe));
+    $('lbl-view-mode').textContent = isGlobe ? T().viewFlat : T().viewGlobe;
+  }
+
+  function enterGlobeMode(lat, lon, startDist) {
+    if (S.viewMode === 'globe') return;
+    S.viewMode = 'globe';
+    const c = map.getCenter();
+    const la = Number.isFinite(lat) ? lat : c.lat;
+    const lo = Number.isFinite(lon) ? lon : c.lng;
+    updateViewModeUI();
+    GlobeCtrl.show(la, lo, startDist || 228);
+  }
+
+  function exitGlobeMode(lat, lon, zoom = 7) {
+    if (S.viewMode === 'flat') return;
+    const ctr = GlobeCtrl.getCenter();
+    const la = Number.isFinite(lat) ? lat : ctr.lat;
+    const lo = Number.isFinite(lon) ? lon : ctr.lon;
+    S.viewMode = 'flat';
+    GlobeCtrl.hide();
+    updateViewModeUI();
+    map.setView([la, lo], Math.max(6, zoom), { animate: false });
+    setTimeout(() => {
+      map.invalidateSize();
+      renderSpotMarkers();
+      scheduleLabels();
+      renderCurrentArrows();
+      updateDepthSourceHint();
+    }, 60);
+  }
+
+  const toggleViewMode = () => {
+    if (S.viewMode === 'globe') exitGlobeMode(undefined, undefined, 7);
+    else enterGlobeMode(undefined, undefined, 250);
+  };
+  $('btn-view-mode').onclick = toggleViewMode;
+  $('btn-view-mobile').onclick = toggleViewMode;
+
   // Layer toggles
   const syncLayers = () => {
+    $('ly-sst').classList.toggle('on', S.layers.sst);
     $('ly-depth').classList.toggle('on', S.layers.depth);
     $('ly-current').classList.toggle('on', S.layers.current);
     $('ly-shops').classList.toggle('on', S.layers.shops);
     $('ly-storms').classList.toggle('on', S.layers.storms);
+    document.body.classList.toggle('sst-on', !!S.layers.sst);
+    GlobeCtrl.setSstVisible(S.layers.sst);
     depthLayer.redraw();
     renderDepthLabels();
     renderCurrentArrows();
     renderShopPins();
     renderStormsOnMap();
   };
+  $('ly-sst').onclick = () => { S.layers.sst = !S.layers.sst; syncLayers(); };
   $('ly-depth').onclick = () => { S.layers.depth = !S.layers.depth; syncLayers(); };
   $('ly-current').onclick = () => { S.layers.current = !S.layers.current; syncLayers(); };
   $('ly-shops').onclick = () => { S.layers.shops = !S.layers.shops; syncLayers(); };
   $('ly-storms').onclick = () => { S.layers.storms = !S.layers.storms; syncLayers(); };
   $('ly-info').onclick = (e) => { e.stopPropagation(); $('info-popover').classList.toggle('open'); };
 
-  // Desktop dock collapse / reopen
+  // Desktop dock collapse / reopen (re-centers 3D Globe smoothly too)
   $('btn-dock-collapse').onclick = () => {
     $('briefing-dock').classList.add('collapsed');
     $('dock-reopen-btn').classList.add('visible');
+    GlobeCtrl.updateCameraOffset();
   };
   $('dock-reopen-btn').onclick = () => {
     $('briefing-dock').classList.remove('collapsed');
     $('dock-reopen-btn').classList.remove('visible');
+    GlobeCtrl.updateCameraOffset();
   };
 
-  // Zoom, GPS, Unit, Language, Favorite, Share
-  $('btn-zoom-in').onclick = () => map.zoomIn();
-  $('btn-zoom-out').onclick = () => map.zoomOut();
+  // Zoom (+ / - works seamlessly across BOTH Flat Map and 3D Globe!)
+  $('btn-zoom-in').onclick = () => {
+    if (S.viewMode === 'globe') GlobeCtrl.zoomBy(0.76);
+    else map.zoomIn();
+  };
+  $('btn-zoom-out').onclick = () => {
+    if (S.viewMode === 'globe') GlobeCtrl.zoomBy(1.28);
+    else if (map.getZoom() <= 6) enterGlobeMode();
+    else map.zoomOut();
+  };
 
   const toggleUnit = () => {
     S.unit = S.unit === 'C' ? 'F' : 'C';
     $('btn-unit').textContent = tempUnit();
     $('btn-unit-mobile').textContent = tempUnit();
+    $('g-sst-min').textContent = S.unit === 'F' ? '32°F' : '0°C';
+    $('g-sst-max').textContent = S.unit === 'F' ? '90°F+' : '32°C+';
     renderAllTelemetry();
     renderSeasonChart();
   };
@@ -1192,6 +1656,7 @@
       let best = null, bd = Infinity;
       for (const sp of S.spots) { const d = distKm(la, lo, sp.lat, sp.lon); if (d < bd) { bd = d; best = sp; } }
       if (best) selectSpot(best, { fly: true });
+      else if (S.viewMode === 'globe') exitGlobeMode(la, lo, 13);
       else map.flyTo([la, lo], 13);
     });
   };
@@ -1211,10 +1676,12 @@
     $('tab-depth').textContent = t.tabs.depth;
     $('tab-season').textContent = t.tabs.season;
     $('tab-shops').textContent = t.tabs.shops;
+    $('lbl-ly-sst').textContent = t.layers.sst;
     $('lbl-ly-depth').textContent = t.layers.depth;
     $('lbl-ly-cur').textContent = t.layers.cur;
     $('lbl-ly-shops').textContent = t.layers.shops;
     $('lbl-ly-storms').textContent = t.layers.storms;
+    $('lbl-view-mode').textContent = S.viewMode === 'globe' ? t.viewFlat : t.viewGlobe;
     $('btn-legacy').textContent = t.legacy;
     $('lbl-k-temp').textContent = t.kTemp;
     $('lbl-k-wave').textContent = t.kWave;
@@ -1305,10 +1772,15 @@
   window.addEventListener('resize', () => {
     if (window.innerWidth < 960) setSheetSnap(S.snap);
     else dock.classList.remove('snap-peek', 'snap-half', 'snap-full');
+    GlobeCtrl.resize();
   });
 
-  // Map move/zoom hooks
+  // Map move/zoom hooks — auto-switch to 3D Globe when zoomed out to z<=5!
   map.on('moveend zoomend', () => {
+    if (S.viewMode === 'flat' && map.getZoom() <= 5) {
+      enterGlobeMode(map.getCenter().lat, map.getCenter().lng, 224);
+      return;
+    }
     renderSpotMarkers();
     renderShopPins();
     scheduleLabels();
@@ -1318,6 +1790,7 @@
 
   // ── 12. Bootstrap All Live Data Immediately ──
   applyLang();
+  updateViewModeUI();
   if (window.innerWidth < 960) setSheetSnap('half');
 
   Promise.all([

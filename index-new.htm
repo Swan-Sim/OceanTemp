@@ -15,17 +15,27 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap">
 
-  <!-- Leaflet & Chart.js -->
+  <!-- Leaflet, Three.js (3D Globe) & Chart.js -->
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
 
-  <link rel="stylesheet" href="/css/redesign.css?v=1">
+  <link rel="stylesheet" href="/css/redesign.css?v=2">
 </head>
 <body>
-  <!-- Full-bleed Satellite + Bathymetry + Current Interactive Stage -->
-  <main id="map-stage" aria-label="해양 수심·조류 인터랙티브 지도">
+  <!-- Full-bleed Satellite + Bathymetry (Flat z>=6) <-> 3D Globe (z<=5) Stage -->
+  <main id="map-stage" aria-label="해양 수심·조류 및 3D 지구본 지도">
     <div id="map"></div>
+    <div id="globe-stage" aria-hidden="true">
+      <div id="globe-webgl"></div>
+      <canvas id="globe-overlay"></canvas>
+      <div id="globe-sst-legend" aria-label="전 세계 표층 수온 범례">
+        <span class="num" id="g-sst-min">0°C</span>
+        <div class="g-sst-bar"></div>
+        <span class="num" id="g-sst-max">32°C+</span>
+      </div>
+    </div>
   </main>
 
   <!-- Top-Left Unified Command Island: Brand + Instant Search + Activity Mode -->
@@ -52,6 +62,9 @@
 
       <!-- Mobile-only quick icons -->
       <div class="mobile-top-actions">
+        <button type="button" class="tool-pill" id="btn-view-mobile" title="3D 지구본 / 평면 지도 전환" aria-label="지구본 전환">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><ellipse cx="12" cy="12" rx="4.2" ry="9"/></svg>
+        </button>
         <button type="button" class="tool-pill" id="btn-gps-mobile" title="내 위치로 이동" aria-label="내 위치로 이동">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4.5 20.3l.7.7L12 18l6.8 3 .7-.7z"/></svg>
         </button>
@@ -84,6 +97,10 @@
 
   <!-- Desktop Top-Right Utilities -->
   <div id="top-right-tools">
+    <button type="button" class="tool-pill" id="btn-view-mode" title="축소 시 3D 지구본으로 자동 전환됩니다">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><ellipse cx="12" cy="12" rx="4.2" ry="9"/></svg>
+      <span id="lbl-view-mode">지구본</span>
+    </button>
     <button type="button" class="tool-pill icon-only" id="btn-gps" title="내 위치로 이동" aria-label="내 위치로 이동">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4.5 20.3l.7.7L12 18l6.8 3 .7-.7z"/></svg>
     </button>
@@ -253,16 +270,20 @@
 
   <!-- Bottom-Right Exposed Layer Toggles -->
   <div id="layer-dock" role="toolbar" aria-label="지도 레이어 전환">
-    <button type="button" class="layer-toggle on" id="ly-depth" title="정밀 수심 등심선 및 조석 보정 수심">
+    <button type="button" class="layer-toggle on globe-only" id="ly-sst" title="전 세계 표층 수온 히트맵 (NOAA/Copernicus)">
+      <span class="lt-dot"></span>
+      <span id="lbl-ly-sst">수온 지도</span>
+    </button>
+    <button type="button" class="layer-toggle on flat-only" id="ly-depth" title="정밀 수심 등심선 및 조석 보정 수심">
       <span class="lt-dot"></span>
       <span id="lbl-ly-depth">수심도</span>
       <span class="lt-sub" id="ly-depth-src">Z12+</span>
     </button>
-    <button type="button" class="layer-toggle on" id="ly-current" title="지형 반영 연안 조류 화살표">
+    <button type="button" class="layer-toggle on flat-only" id="ly-current" title="지형 반영 연안 조류 화살표">
       <span class="lt-dot"></span>
       <span id="lbl-ly-cur">조류</span>
     </button>
-    <button type="button" class="layer-toggle" id="ly-shops" title="다이브샵·풀장 표시">
+    <button type="button" class="layer-toggle flat-only" id="ly-shops" title="다이브샵·풀장 표시">
       <span class="lt-dot"></span>
       <span id="lbl-ly-shops">샵</span>
     </button>
@@ -286,6 +307,6 @@
     </div>
   </div>
 
-  <script src="/js/redesign.js?v=2"></script>
+  <script src="/js/redesign.js?v=3"></script>
 </body>
 </html>

@@ -101,6 +101,88 @@ button {
   width: 100%;
   height: 100%;
   background: #071321;
+  transition: opacity 0.36s var(--ease-out);
+}
+body.mode-globe #map {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ── 3D Globe Stage (Auto-activated at z<=5 to eliminate polar/mid-lat Mercator distortion) ── */
+#globe-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  opacity: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at 60% 48%, hsl(213, 56%, 12%) 0%, hsl(215, 62%, 6%) 58%, hsl(218, 68%, 3%) 100%);
+  transition: opacity 0.38s var(--ease-out);
+  touch-action: none;
+  cursor: grab;
+}
+#globe-stage:active { cursor: grabbing; }
+body.mode-globe #globe-stage {
+  opacity: 1;
+  pointer-events: auto;
+}
+#globe-webgl, #globe-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#globe-overlay {
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Minimalist SST Legend (visible in Globe mode when SST layer is active) */
+#globe-sst-legend {
+  position: fixed;
+  right: var(--gap-edge);
+  bottom: 78px;
+  z-index: 26;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: var(--radius-md);
+  background: var(--surface-glass-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-pill), var(--highlight-top);
+  backdrop-filter: blur(16px);
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+  pointer-events: none;
+}
+body.mode-globe.sst-on #globe-sst-legend {
+  display: inline-flex;
+}
+.g-sst-bar {
+  width: 112px;
+  height: 6px;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #93c5fd 0%, #2563eb 22%, #0d9488 45%, #22c55e 62%, #facc15 78%, #f97316 90%, #dc2626 100%);
+}
+
+/* Mode-aware layer toggles */
+.globe-only { display: none; }
+body.mode-globe .globe-only { display: inline-flex; }
+body.mode-globe .flat-only { display: none; }
+body.mode-globe #btn-view-mode,
+body.mode-globe #btn-view-mobile {
+  background: var(--surface-active);
+  border-color: hsla(199, 89%, 60%, 0.55);
+  color: #fff;
+}
+@media (max-width: 959px) {
+  #globe-sst-legend {
+    right: 10px;
+    bottom: auto;
+    top: calc(max(10px, env(safe-area-inset-top)) + 168px);
+    padding: 5px 8px;
+  }
+  .g-sst-bar { width: 72px; }
 }
 
 /* Refine Leaflet chrome */

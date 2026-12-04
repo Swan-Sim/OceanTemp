@@ -21,7 +21,7 @@
     const tileY = (lat) => { const r = lat * Math.PI / 180; return Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * (1 << DTILE_Z)); };
 
     // 수심 띠 색 (깊을수록 반투명 단색이 겹쳐 진해짐)
-    const DFILL = { 1: ['#a5f3fc', 0.10], 5: ['#7dd3fc', 0.12], 10: ['#38bdf8', 0.09], 20: ['#0ea5e9', 0.09], 30: ['#0284c7', 0.09], 40: ['#0369a1', 0.09], 50: ['#075985', 0.09], 60: ['#0c4a6e', 0.1], 80: ['#082f49', 0.1], 100: ['#041e33', 0.12], 120: ['#03182b', 0.12], 150: ['#021224', 0.14] };
+    const DFILL = { 1: ['#67e8f9', 0.17], 5: ['#7dd3fc', 0.12], 10: ['#38bdf8', 0.09], 20: ['#0ea5e9', 0.09], 30: ['#0284c7', 0.09], 40: ['#0369a1', 0.09], 50: ['#075985', 0.09], 60: ['#0c4a6e', 0.1], 80: ['#082f49', 0.1], 100: ['#041e33', 0.12], 120: ['#03182b', 0.12], 150: ['#021224', 0.14] };
 
     // [ADD] 포인트 현지 지형(관리자 입력)이 이 타일에 걸리면 주소에 짧은 표시를 붙여요(서버 api/_depth.js profSig와 같은 계산)
     function profParam(x, y) {
@@ -51,7 +51,8 @@
       const toLon = (qx) => t.w + qx / 4096 * (t.e - t.w);
       if (d.v === 2 && d.Ln) {
         Object.keys(d.Ln).forEach(k => {
-          const depth = +k; if (!depth || depth < 5) return;
+          const depth = +k; if (!depth || depth < 2) return;
+          const minSpan = depth < 5 ? 180 : 90;
           (d.Ln[k] || []).forEach(arr => {
             if (!arr || arr.length < 8) return;
             let x = 0, y = 0, mnx = Infinity, mxx = -Infinity, mny = Infinity, mxy = -Infinity;
@@ -62,7 +63,7 @@
               if (y < mny) mny = y; if (y > mxy) mxy = y;
               pts.push([x, y]);
             }
-            if (Math.max(mxx - mnx, mxy - mny) < 90 && pts.length < 10) return; // 초소형 잡점(수십 m 이하) 라벨 제외
+            if (Math.max(mxx - mnx, mxy - mny) < minSpan && pts.length < 10) return; // 초소형 잡점(수십 m 이하) 라벨 제외
             for (let pt = 0; pt < pts.length; pt++) {
               if (pt % 6 === 3) out.push([toLat(pts[pt][1]), toLon(pts[pt][0]), depth]);
             }
@@ -134,8 +135,8 @@
         const tm = setTimeout(() => { try { ac && ac.abort(); } catch (_) {} }, 55000);
         const rf = dRefresh.has(key);
         const url = tz === 15
-          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=32${rf ? '&rf=1' : ''}`
-          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=32${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
+          ? `/api/spotobs?svc=dvec&z=15&x=${x}&y=${y}&v=33${rf ? '&rf=1' : ''}`
+          : `/api/spotobs?svc=dvec&x=${x}&y=${y}&v=33${profParam(x, y)}${fixParam()}${DV_MODE ? '&m=' + DV_MODE : ''}${rf ? '&rf=1' : ''}`;
         fetch(url, ac ? { signal: ac.signal } : undefined)
           .then(r => r.json())
           .then(d => {
@@ -450,6 +451,7 @@
         for (let i = 0; i < tl.lbl.length; i++) {
           const p = tl.lbl[i];
           if (z <= 12 && p[2] > 40) continue;
+          if (z < 14 && p[2] < 5) continue;
           if (!b.contains([p[0], p[1]])) continue;
           (cand[p[2]] = cand[p[2]] || []).push([c.distanceTo([p[0], p[1]]), p]);
         }

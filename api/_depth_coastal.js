@@ -421,6 +421,122 @@ function chamfer(D, R, C, ax, ay, V) {
   return D;
 }
 
+// ── 조류 지형 엔진(js/current-terrain.js)의 16방향 레이 폐쇄도(enclosure)를 수심 격자에 이식 ──
+//  OSM 해안선을 연결·단순화(12m)한 뒤 전 세계 공통 0.001° 격자에서 16방향 2km 레이를 쏴
+//  외해(0~0.45)와 닫힌 만·항구·라군(0.56~1.0)을 정확히 구분 (타일 경계 양쪽에서 100% 동일한 값 보장)
+function computeCoastEnclosure(g, segs, kx, ky) {
+  const R = g.rows, C = g.cols, N = R * C;
+  const ENC = new Float32Array(N);
+  if (!segs || !segs.length) return ENC;
+
+  // 1) 중복 세그먼트 제거 + 끝점 이어 붙여 폴리라인 복원
+  const seen = new Set(), uniq = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const k = `${s[0]}_${s[1]}_${s[2]}_${s[3]}`;
+    if (seen.has(k)) continue;
+    seen.add(k); uniq.push(s);
+  }
+  const PK = (la, lo) => `${Math.round(la * 1e5)}_${Math.round(lo * 1e5)}`;
+  const nextMap = new Map(), used = new Uint8Array(uniq.length);
+  for (let i = 0; i < uniq.length; i++) {
+    const k = PK(uniq[i][0], uniq[i][1]);
+    const a = nextMap.get(k); if (a) a.push(i); else nextMap.set(k, [i]);
+  }
+  const lines = [];
+  for (let i = 0; i < uniq.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const pts = [[uniq[i][0], uniq[i][1]], [uniq[i][2], uniq[i][3]]];
+    for (;;) {
+      const last = pts[pts.length - 1], arr = nextMap.get(PK(last[0], last[1]));
+      let nxt = -1;
+      if (arr) for (let j = 0; j < arr.length; j++) if (!used[arr[j]]) { nxt = arr[j]; break; }
+      if (nxt < 0) break;
+      used[nxt] = 1; pts.push([uniq[nxt][2], uniq[nxt][3]]);
+    }
+    lines.push(pts);
+  }
+
+  // 2) Douglas-Peucker 단순화(12m 오차) → 복잡한 리아스식·산호초 해안에서도 16레이 < 50ms
+  const simp = (l, tol) => {
+    if (l.length < 3) return l;
+    const keep = new Uint8Array(l.length); keep[0] = keep[l.length - 1] = 1;
+    const st = [[0, l.length - 1]];
+    while (st.length) {
+      const [a, b] = st.pop();
+      const ax = l[a][1] * kx, ay = l[a][0] * ky, bx = l[b][1] * kx, by = l[b][0] * ky;
+      const dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1;
+      let m = -1, mi = -1;
+      for (let i = a + 1; i < b; i++) {
+        const d = Math.abs((l[i][1] * kx - ax) * dy - (l[i][0] * ky - ay) * dx) / L;
+        if (d > m) { m = d; mi = i; }
+      }
+      if (m > tol) { keep[mi] = 1; st.push([a, mi], [mi, b]); }
+    }
+    return l.filter((_, i) => keep[i]);
+  };
+  const W = [];
+  for (let i = 0; i < lines.length; i++) {
+    const sl = simp(lines[i], 12);
+    for (let j = 1; j < sl.length; j++) {
+      const ax = (sl[j - 1][1] - g.lo0) * kx, ay = (sl[j - 1][0] - g.la0) * ky;
+      const bx = (sl[j][1] - g.lo0) * kx, by = (sl[j][0] - g.la0) * ky;
+      const dx = bx - ax, dy = by - ay;
+      if (dx * dx + dy * dy < 1) continue;
+      W.push([ax, ay, dx, dy, Math.min(ax, bx), Math.max(ax, bx), Math.min(ay, by), Math.max(ay, by)]);
+    }
+  }
+  if (!W.length) return ENC;
+
+  // 3) 전 세계 공통 0.001°(~111m) 격자에서 16방향 2km 레이 캐스팅 → 쌍선형 보간
+  const ES = 0.001, RAY_R = 2000, NR = 16;
+  const dirs = [];
+  for (let k = 0; k < NR; k++) { const a = k / NR * 2 * Math.PI; dirs.push([Math.sin(a), Math.cos(a)]); }
+  const laMax = g.la0 + (R - 1) * g.dla, loMax = g.lo0 + (C - 1) * g.dlo;
+  const eLa0 = Math.floor(g.la0 / ES) * ES, eLo0 = Math.floor(g.lo0 / ES) * ES;
+  const eR = Math.ceil((laMax - eLa0) / ES) + 1, eC = Math.ceil((loMax - eLo0) / ES) + 1;
+  const E = new Float32Array(eR * eC);
+  for (let er = 0; er < eR; er++) {
+    const py = (eLa0 + er * ES - g.la0) * ky;
+    for (let ec = 0; ec < eC; ec++) {
+      const px = (eLo0 + ec * ES - g.lo0) * kx;
+      const near = [];
+      for (let i = 0; i < W.length; i++) {
+        const s = W[i];
+        if (px < s[4] - RAY_R || px > s[5] + RAY_R || py < s[6] - RAY_R || py > s[7] + RAY_R) continue;
+        near.push(s);
+      }
+      if (!near.length) continue;
+      let blk = 0;
+      for (let k = 0; k < NR; k++) {
+        const ux = dirs[k][0], uy = dirs[k][1];
+        for (let i = 0; i < near.length; i++) {
+          const s = near[i], den = ux * s[3] - uy * s[2];
+          if (Math.abs(den) < 1e-9) continue;
+          const qx = s[0] - px, qy = s[1] - py;
+          const tt = (qx * s[3] - qy * s[2]) / den;
+          if (tt <= 3 || tt > RAY_R) continue;
+          const ss = (qx * uy - qy * ux) / den;
+          if (ss >= 0 && ss <= 1) { blk++; break; }
+        }
+      }
+      E[er * eC + ec] = blk / NR;
+    }
+  }
+  for (let r = 0; r < R; r++) {
+    const fi = Math.max(0, Math.min(eR - 1.0001, (g.la0 + r * g.dla - eLa0) / ES));
+    const i0 = Math.floor(fi), a = fi - i0;
+    for (let c = 0; c < C; c++) {
+      const fj = Math.max(0, Math.min(eC - 1.0001, (g.lo0 + c * g.dlo - eLo0) / ES));
+      const j0 = Math.floor(fj), b = fj - j0;
+      ENC[r * C + c] = E[i0 * eC + j0] * (1 - a) * (1 - b) + E[i0 * eC + j0 + 1] * (1 - a) * b
+        + E[(i0 + 1) * eC + j0] * a * (1 - b) + E[(i0 + 1) * eC + j0 + 1] * a * b;
+    }
+  }
+  return ENC;
+}
+
 // ── 방안 2C: 동적 연안 경사 보정 (거친 GMRT + 중해상도 KHOA 150m / EMODnet 115m 연안 0~180m) ──
 function applyCoastalSlope(g, segs, steepArr, opts = {}) {
   if (!segs || !segs.length) return 0;
@@ -465,6 +581,9 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
     if (bestIdx >= 0 && steepArr) ST[idx] = steepArr[bestIdx];
   }
 
+  const ENC = (coarse || opts.withEnc) ? computeCoastEnclosure(g, segs, kx, ky) : null;
+  g._coast = { SD, D, ENC };
+
   let changed = 0;
   if (!coarse) {
     // ── 중해상도(KHOA 150m / EMODnet 115m) 및 멀티빔(NOAA bag): 연안 0~refineZone(m)만 보간, 실측 멀티빔 픽셀(_bagMask)은 100% 보존 ──
@@ -504,7 +623,7 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
     return changed;
   }
 
-  // ── 거친 자료(GMRT ~450m): 육지 경사 + OSM cliff/beach 태그 + 1km 내 깊은 바다 유무로 직벽/완만 동적 결정 ──
+  // ── 거친 자료(GMRT ~450m): 육지 경사 + OSM 해안선 지형(조류 엔진 동일) + 16방향 폐쇄도로 직벽/완만·만(Bay) 수심 동적 결정 ──
   chamfer(D, R, C, ax, ay, ST);
   const SHORE_W = 500, SHORE_W2 = 1400, NEAR_D = 10, WALL_D = 50, DEEP_D = 100, FAR0 = 1800, FAR1 = 2800;
   const taperW = (o) => SHORE_W + (SHORE_W2 - SHORE_W) * cl((o - 30) / 30);
@@ -530,22 +649,41 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
   const dem = opts.dem || null;
   for (let i = 0; i < N; i++) {
     const v = g.z[i];
+    const d = D[i];
     let ev = null;
-    // 육지 고도(Terrarium DEM >= +4m)가 확실한 내륙에서 거친 GMRT 오차로 음수(바다)가 남은 가짜 내륙 등고선 제거
-    if (dem && v != null && v < 0) {
+    if (dem && (d < FAR1 || (v != null && v < 0))) {
       const r = Math.floor(i / C), c = i - r * C;
       ev = demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo);
-      if (ev != null && ev >= 4) { g.z[i] = Math.max(2, Math.round(ev * 10) / 10); changed++; continue; }
     }
-    const d = D[i]; if (!(d < FAR1)) continue;
+    // 1) Terrarium DEM 고도 >= +4m인 확실한 육지(깊은 외해 제외) → 항상 육지 고정 (v>=0·v<0 무관, 연안 가상 연못 차단)
+    if (ev != null && ev >= 4 && !(v != null && v < -15 && d > 150)) {
+      const lv = Math.max(2, Math.round(ev * 10) / 10);
+      if (v == null || v < 0) { g.z[i] = lv; changed++; }
+      continue;
+    }
+    if (!(d < FAR1)) continue;
+    // 2) OSM 해안선 육지 쪽(SD=1): 깊은 외해 2중 방어 유지
     if (SD[i] && d < searchMax) {
-      // 깊은 외해(-15m 이심·해안 120m 밖·육지 DEM 1.5m 미만)는 잘못된 OSM 해안선 조각이 있어도 절대 육지로 덮어쓰지 않음
       if (v == null || (v < 0 && (v >= -15 || d < 120 || (ev != null && ev >= 1.5)))) { g.z[i] = 2; changed++; }
       continue;
     }
-    if (v == null || v >= 0) { if (d < SHORE_W) { g.z[i] = -Math.max(0.5, 10 * d / SHORE_W); changed++; } continue; }
+    const enc = ENC ? ENC[i] : 0;
+    // 3) OSM 해안선 바다 쪽(SD=0)인데 거친 GMRT가 육지(v>=0)로 잘못 표시한 곳(조류 화살표 알고리즘과 동일한 1.5km 반경 적용)
+    if (v == null || v >= 0) {
+      // 해안선 직근(120m 이내) DEM >= +2.2m인 실제 언덕·육지는 물로 덮지 않음
+      if (ev != null && ev >= 2.2 && d < 120) continue;
+      if (d < searchMax) {
+        const encW = cl((enc - 0.45) / 0.25);
+        const openD = Math.min(10, 10 * d / SHORE_W);
+        const bayD = Math.min(5.5, 1.0 + 4.5 * d / 800);
+        const minD = d >= 18 ? 1.15 : Math.max(0.5, 1.15 * d / 18);
+        g.z[i] = -Math.max(minD, openD + (bayD - openD) * encW);
+        changed++;
+      }
+      continue;
+    }
     const o = -v, s = ST[i];
-    // 완만(비치) 곡선: 모래 해변은 벽 없이 부드럽게 깊어짐
+    // 완만(비치) 곡선: 모래 해변·만 안쪽은 벽 없이 부드럽게 깊어짐
     const f0 = Math.min(1, d / taperW(o));
     const fBeach = Math.pow(f0, 1 + (1 - s) * 0.25);
     const zBeach = Math.max(0.5, o * (fBeach + (1 - fBeach) * cl((o - 70) / 50)));
@@ -562,10 +700,13 @@ function applyCoastalSlope(g, segs, steepArr, opts = {}) {
       zWall = o >= DEEP_D ? o : !(of < WALL_D) ? Math.max(WALL_D, o) : Math.max(WALL_D, WALL_D + (DEEP_D - WALL_D) * (o - of) / (DEEP_D - of));
       zWall = o + (zWall - o) * (1 - cl((d - FAR0) / (FAR1 - FAR0)));
     }
-    // 실제 직벽 가중치 = (주변에 깊은 바다 존재) × (육지 경사·OSM 태그 직벽도)
+    // 실제 직벽 가중치 = (주변 깊은 바다) × (육지 경사·태그) × (열린 외해 노출도: 닫힌 만·라군 안에서는 가짜 직벽 억제)
     const deepW = cl((M[i] - 30) / 35);
-    const wallW = deepW * cl((s - 0.22) / 0.58);
-    const nv = -Math.max(0.5, zBeach + (zWall - zBeach) * wallW);
+    const encDamp = 1 - cl((enc - 0.50) / 0.22);
+    const wallW = deepW * cl((s - 0.22) / 0.58) * encDamp;
+    // 해안 20m 밖 실제 바다(DEM < 1.5m)는 최소 1.15m 확보 → 얕은 만이 1m 채움 누락으로 빈 땅처럼 사라지는 현상 방지
+    const floorD = (d >= 20 && (ev == null || ev < 1.5)) ? 1.15 : 0.5;
+    const nv = -Math.max(floorD, zBeach + (zWall - zBeach) * wallW);
     if (Math.abs(nv - v) > 0.05) { g.z[i] = nv; changed++; }
   }
   return changed;
@@ -626,13 +767,19 @@ async function fetchAcaGeomorphic(x, y, tileBox, redisPipeline, getText) {
   }
 }
 
-// ACA 5m 리프 지형 → 얕은 수심(0~15m) & 리프 외곽 드롭오프 월 보정 (미태깅 외곽 엣지 포함 일관 적용 + 부드러운 전이)
-function applyAcaShallow(g, acaPolys) {
+// ACA 5m 리프 지형 → 얕은 수심(0~15m) & 리프 외곽 드롭오프 월 보정
+//  (슬리버 틈 닫기 + OSM 해안선·DEM·16방향 폐쇄도 연동으로 육지/만 내부 가상 연못·싱크홀 원천 차단)
+function applyAcaShallow(g, acaPolys, opts = {}) {
   if (!acaPolys || !acaPolys.length) return 0;
   const R = g.rows, C = g.cols, N = R * C;
   const lat0 = g.la0 + (R - 1) * g.dla / 2;
   const kx = Math.cos(lat0 * Math.PI / 180) * 111320, ky = 111320;
   const ax = g.dlo * kx, ay = g.dla * ky;
+  const dem = opts.dem || null;
+  const coast = opts.coast || g._coast || null;
+  const SD = coast && coast.SD && coast.SD.length === N ? coast.SD : null;
+  const DCoast = coast && coast.D && coast.D.length === N ? coast.D : null;
+  const ENC = coast && coast.ENC && coast.ENC.length === N ? coast.ENC : null;
 
   // 각 격자 칸에 ACA 지형 코드 래스터화 (스캔라인)
   const cls = new Uint8Array(N);
@@ -661,10 +808,26 @@ function applyAcaShallow(g, acaPolys) {
     }
   }
 
-  // 리프 플랫/크레스트(1,2) 경계 거리(DFlat) + 육지(z>=0) 거리(DLand) → 리프의 '바다 쪽'과 '해변(안쪽) 사이 틈'을 360° 방향 무관하게 정확 구분
+  // ACA 다각형 사이 1~2칸 미세 틈(슬리버) 닫기 → 리프 플랫 안 작은 빈틈이 가짜 20m 싱크홀로 파이는 버그 방지
+  const clsOrig = cls.slice();
+  for (let r = 1; r < R - 1; r++) for (let c = 1; c < C - 1; c++) {
+    const i = r * C + c;
+    if (clsOrig[i]) continue;
+    let orth = 0, diag = 0, pick = 0;
+    const o4 = [clsOrig[i - 1], clsOrig[i + 1], clsOrig[i - C], clsOrig[i + C]];
+    for (let k = 0; k < 4; k++) if (o4[k] >= 1 && o4[k] <= 6) { orth++; if (!pick || o4[k] < pick) pick = o4[k]; }
+    const d4 = [clsOrig[i - C - 1], clsOrig[i - C + 1], clsOrig[i + C - 1], clsOrig[i + C + 1]];
+    for (let k = 0; k < 4; k++) if (d4[k] >= 1 && d4[k] <= 6) { diag++; if (!pick || d4[k] < pick) pick = d4[k]; }
+    if (orth >= 3 || (orth + diag) >= 5) cls[i] = pick;
+  }
+
+  // 리프 플랫/크레스트(1,2) 경계 거리(DFlat) + 육지(z>=0 또는 SD=1) 거리(DLand)
   const DLand = new Float32Array(N).fill(Infinity);
   let hasLand = false;
-  for (let i = 0; i < N; i++) { const v = g.z[i]; if (v == null || v >= 0) { DLand[i] = 0; hasLand = true; } }
+  for (let i = 0; i < N; i++) {
+    const v = g.z[i];
+    if (v == null || v >= 0 || (SD && SD[i])) { DLand[i] = 0; hasLand = true; }
+  }
   if (hasLand) chamfer(DLand, R, C, ax, ay);
 
   const DFlat = new Float32Array(N).fill(Infinity);
@@ -675,38 +838,67 @@ function applyAcaShallow(g, acaPolys) {
   }
   if (hasFlat) chamfer(DFlat, R, C, ax, ay, FlatDLand);
 
-  const rc = Math.max(1, Math.round(900 / ax)), rr = Math.max(1, Math.round(900 / ay));
+  // 국지 깊은 수심 창: 320m 반경(실제 드롭오프 직근 확인용 — 900m 원거리 깊은 바다가 만 안쪽에 가짜 싱크홀을 파는 현상 차단)
+  const rc = Math.max(1, Math.round(320 / ax)), rr = Math.max(1, Math.round(320 / ay));
   const M0 = new Float32Array(N), M1 = new Float32Array(N), M = new Float32Array(N);
   for (let i = 0; i < N; i++) { const v = g.z[i]; M0[i] = v != null && v < 0 ? -v : 0; }
   for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) { let m = 0; for (let k = Math.max(0, c - rc); k <= Math.min(C - 1, c + rc); k++) m = Math.max(m, M0[r * C + k]); M1[r * C + c] = m; }
   for (let c = 0; c < C; c++) for (let r = 0; r < R; r++) { let m = 0; for (let k = Math.max(0, r - rr); k <= Math.min(R - 1, r + rr); k++) m = Math.max(m, M1[k * C + c]); M[r * C + c] = m; }
 
+  const zOrig = g.z.slice();
   let changed = 0;
   for (let i = 0; i < N; i++) {
-    const v = g.z[i]; if (v == null || v >= 0) continue; // 육지는 유지
+    const v = zOrig[i]; if (v == null || v >= 0) continue; // 육지는 유지
+    if (SD && SD[i]) continue; // OSM 해안선 육지 쪽은 절대 수심 굴착 금지
+    const r = Math.floor(i / C), c = i - r * C;
+    const ev = dem ? demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo) : null;
+    if (ev != null && ev >= 2.0) continue; // DEM +2m 이상 육지 보호
+
     const code = cls[i], cur = -v;
+    const dc = DCoast ? DCoast[i] : Infinity;
+    const enc = ENC ? ENC[i] : 0;
     const isSeaward = !hasLand || (DLand[i] > FlatDLand[i] + 15);
     let nv = cur;
-    if (code === 1) nv = Math.min(Math.max(cur, 1.1), 1.2); // Reef Crest (~1.1m, 1m 채움 누락 구멍 방지)
-    else if (code === 2) nv = Math.min(Math.max(cur, 1.2), 1.8); // Reef Flat (~1.2~1.8m, 2m 점선 안쪽 산호 평탄대)
+
+    if (code === 1) nv = Math.min(Math.max(cur, 1.15), 1.3); // Reef Crest (~1.2m)
+    else if (code === 2) {
+      // 좁은 연안 산호 평탄대(해안 ≤220m, 카사이·탈리사이·화이트비치)는 1.2~1.8m 유지,
+      // 넓은 만·라군 안쪽(해안 >220m, 론다 만 등)은 1.8~4.2m까지 자연스럽게 경사 허용 → 2m 등심선·만 지형 표현
+      const cap = dc <= 220 ? 1.8 : Math.min(4.2, 1.8 + (dc - 220) * 0.0045);
+      const flr = dc <= 180 ? 1.2 : Math.min(2.6, 1.2 + (dc - 180) * 0.0025);
+      nv = Math.min(Math.max(cur, flr), cap);
+    }
     else if (code === 3) nv = cur > 6 ? 4.0 : Math.min(Math.max(cur, 1.5), 4.5); // Shallow Lagoon (~3~5m)
     else if (code === 4) nv = cur > 16 ? 10.0 : cur; // Deep Lagoon (~8~12m)
     else if (code === 5) nv = cur > 15 ? 7.5 : cur; // Back Reef Slope (~5~12m)
     else if (code === 6) nv = cur > 22 ? 14.0 : cur; // Plateau (~10~18m)
     else if (!code && hasFlat && !isSeaward && DFlat[i] > 0 && DFlat[i] <= 120) {
-      // 리프 플랫과 해변 사이의 얕은 조간대 틈: 절대 깊어지지 않고 1.1~1.5m 유지
-      nv = Math.min(Math.max(cur, 1.1), 1.5);
-    } else if (code === 8 && isSeaward) { // Reef Slope (Outer drop-off): 급경사 리프 월 (2.5m → 34m)
+      // 리프 플랫과 해변 사이의 얕은 조간대 틈: 절대 깊어지지 않고 1.15~1.5m 유지
+      nv = Math.min(Math.max(cur, 1.15), 1.5);
+    } else if (code === 8 && isSeaward && dc > 40 && (ev == null || ev < 1.5)) { // Reef Slope (Outer drop-off)
       const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 50;
       const target = 2.5 + 31.5 * cl(d / 95);
       nv = Math.max(cur, target);
-    } else if ((code === 7 && isSeaward) || (hasFlat && !code && isSeaward && DFlat[i] > 0 && DFlat[i] <= 240 && M[i] >= 25)) {
-      // [FIX] Sheltered Reef Slope(7) 또는 ACA가 슬로프를 누락한 리프 외곽(예: 모알보알 카사이 포인트):
-      //       리프 플랫의 '바다 쪽' 경계 바깥에서만 일관된 드롭오프 월을 생성하고 130~240m에서 원래 GMRT와 부드럽게 연결 → 타일 경계 단차 제거!
+    } else if (code === 7 && isSeaward && dc > 40 && (ev == null || ev < 1.5) && M[i] >= 18) {
       const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 60;
-      const deepK = cl((M[i] - 20) / 30);
-      const wall = 2.2 + 25.8 * cl(d / 115); // 15m→5.5m, 35m→10m, 80m→20m, 115m→28m
-      const fade = code === 7 ? 1 : (d <= 130 ? 1 : 1 - cl((d - 130) / 110));
+      const deepK = cl((M[i] - 15) / 25) * (1 - cl((enc - 0.55) / 0.25));
+      const wall = 2.2 + 25.8 * cl(d / 115);
+      const target = cur + (Math.max(cur, wall) - cur) * deepK;
+      nv = Math.max(cur, target);
+    } else if (hasFlat && !code && isSeaward && dc > 55 && (ev == null || ev < 1.5) && enc < 0.56 && DFlat[i] > 0 && DFlat[i] <= 240 && M[i] >= 22) {
+      // [FIX] 미태깅 외곽 드롭오프(카사이 포인트 등): 열린 외해(enc<0.56)·직근 320m 깊은 수심(>=22m)·주변 열린 수역(>=3/8)인 경우만 적용
+      let openNb = 0;
+      for (const [dr, dc2] of [[-2, 0], [2, 0], [0, -2], [0, 2], [-2, -2], [-2, 2], [2, -2], [2, 2]]) {
+        const rr2 = r + dr, cc2 = c + dc2;
+        if (rr2 < 0 || rr2 >= R || cc2 < 0 || cc2 >= C) continue;
+        const j = rr2 * C + cc2;
+        if (!cls[j] && zOrig[j] != null && zOrig[j] < -1.5 && !(SD && SD[j])) openNb++;
+      }
+      if (openNb < 3) continue;
+      const d = hasFlat && Number.isFinite(DFlat[i]) ? DFlat[i] : 60;
+      const deepK = cl((M[i] - 18) / 25) * (1 - cl((enc - 0.42) / 0.16));
+      const wall = 2.2 + 25.8 * cl(d / 115);
+      const fade = d <= 130 ? 1 : 1 - cl((d - 130) / 110);
       const target = cur + (Math.max(cur, wall) - cur) * deepK * fade;
       nv = Math.max(cur, target);
     } else continue;
@@ -735,9 +927,45 @@ function applyAcaShallow(g, acaPolys) {
   return changed;
 }
 
+// ── 육지 속 고립된 초소형 가상 연못 제거 (바다와 연결되지 않은 <=16칸 폐쇄 웅덩이 정리) ──
+//  패딩된 작업 격자(±1.45km)에서 수행하므로 타일 경계 양쪽에서 동일한 판단 유지
+function removeVirtualPonds(g, dem, coast) {
+  const R = g.rows, C = g.cols, N = R * C;
+  const SD = coast && coast.SD && coast.SD.length === N ? coast.SD : null;
+  const vis = new Uint8Array(N);
+  const q = new Int32Array(N);
+  let removed = 0;
+  for (let i = 0; i < N; i++) {
+    if (vis[i]) continue;
+    const v0 = g.z[i];
+    if (v0 == null || v0 >= 0) continue;
+    let head = 0, tail = 0, touchesBorder = false, maxD = 0, landVotes = 0;
+    vis[i] = 1; q[tail++] = i;
+    while (head < tail) {
+      const idx = q[head++], r = Math.floor(idx / C), c = idx - r * C;
+      if (r === 0 || r === R - 1 || c === 0 || c === C - 1) touchesBorder = true;
+      const d = -g.z[idx]; if (d > maxD) maxD = d;
+      if (SD && SD[idx]) landVotes++;
+      else if (dem) {
+        const ev = demAt(dem, g.la0 + r * g.dla, g.lo0 + c * g.dlo);
+        if (ev != null && ev >= 2.0) landVotes++;
+      }
+      if (c > 0) { const j = idx - 1; if (!vis[j] && g.z[j] != null && g.z[j] < 0) { vis[j] = 1; q[tail++] = j; } }
+      if (c < C - 1) { const j = idx + 1; if (!vis[j] && g.z[j] != null && g.z[j] < 0) { vis[j] = 1; q[tail++] = j; } }
+      if (r > 0) { const j = idx - C; if (!vis[j] && g.z[j] != null && g.z[j] < 0) { vis[j] = 1; q[tail++] = j; } }
+      if (r < R - 1) { const j = idx + C; if (!vis[j] && g.z[j] != null && g.z[j] < 0) { vis[j] = 1; q[tail++] = j; } }
+    }
+    if (!touchesBorder && tail <= 16 && (tail <= 12 || landVotes > 0 || maxD < 15)) {
+      for (let k = 0; k < tail; k++) g.z[q[k]] = 2;
+      removed += tail;
+    }
+  }
+  return removed;
+}
+
 module.exports = {
   parsePng, parseTiffF32, fromEmodnetWcs, fromNoaaHiRes,
   upsampleGrid, fetchTerrariumDem, demAt, fetchCoastTags,
   computeSegmentSteepness, applyCoastalSlope,
-  fetchAcaGeomorphic, applyAcaShallow
+  fetchAcaGeomorphic, applyAcaShallow, removeVirtualPonds
 };

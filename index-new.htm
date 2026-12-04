@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#060d18">
+  <title>otemp — 실시간 해양 수심도 · 다이빙·서핑 입수 브리핑 (리디자인 프로토타입)</title>
+  <meta name="description" content="입수 전 5초 판단: 전 세계 다이빙·프리다이빙·서핑 포인트의 정밀 수심도, 조석 보정 수심, 조류 흐름, 수면/해안 쇄파, 수심별 수온 프로파일을 한 화면에서 확인하세요.">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+
+  <!-- Fonts: Pretendard (Korean) + Inter + JetBrains Mono (Tabular Telemetry) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap">
+
+  <!-- Leaflet & Chart.js -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+
+  <link rel="stylesheet" href="/css/redesign.css?v=1">
+</head>
+<body>
+  <!-- Full-bleed Satellite + Bathymetry + Current Interactive Stage -->
+  <main id="map-stage" aria-label="해양 수심·조류 인터랙티브 지도">
+    <div id="map"></div>
+  </main>
+
+  <!-- Top-Left Unified Command Island: Brand + Instant Search + Activity Mode -->
+  <header id="top-command">
+    <div class="cmd-row">
+      <div class="brand-search-shell">
+        <a href="/index-new.htm" class="brand-mark" aria-label="otemp 홈">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M5.5 13.5c1.8-1.6 3.5-1.6 5.2 0s3.4 1.6 5.2 0c.8-.7 1.6-1.1 2.5-1.2"/>
+            <path d="M7.5 17c1.4-1.1 2.8-1.1 4.2 0s2.8 1.1 4.2 0" opacity="0.65"/>
+          </svg>
+          <span class="brand-word">otemp</span>
+          <span class="brand-badge">BETA</span>
+        </a>
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>
+          </svg>
+          <input type="text" id="search-input" autocomplete="off" spellcheck="false" placeholder="포인트·해변·섬 검색 (예: 모알보알, 제주, 라구나)" aria-label="포인트 검색">
+          <button type="button" id="search-clear" aria-label="검색어 지우기">&times;</button>
+        </div>
+      </div>
+
+      <!-- Mobile-only quick icons -->
+      <div class="mobile-top-actions">
+        <button type="button" class="tool-pill" id="btn-gps-mobile" title="내 위치로 이동" aria-label="내 위치로 이동">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4.5 20.3l.7.7L12 18l6.8 3 .7-.7z"/></svg>
+        </button>
+        <button type="button" class="tool-pill num" id="btn-unit-mobile" title="온도 단위 전환">°C</button>
+      </div>
+    </div>
+
+    <div id="search-dropdown" role="listbox" aria-label="검색 결과">
+      <div class="search-quick-regions">
+        <div class="search-sec-title" id="lbl-quick-spots">인기 다이빙 · 서핑 지역</div>
+        <div class="region-chips" id="region-chips">
+          <button type="button" class="region-chip" data-q="모알보알">모알보알</button>
+          <button type="button" class="region-chip" data-q="제주">제주 서귀포</button>
+          <button type="button" class="region-chip" data-q="Laguna">라구나 비치</button>
+          <button type="button" class="region-chip" data-q="Okinawa">오키나와</button>
+          <button type="button" class="region-chip" data-q="Bali">발리</button>
+          <button type="button" class="region-chip" data-q="Dahab">다합</button>
+        </div>
+      </div>
+      <div id="search-results"></div>
+    </div>
+
+    <nav class="activity-strip" aria-label="활동 모드 선택">
+      <button type="button" class="act-btn active" data-act="dive" id="act-dive">다이빙</button>
+      <button type="button" class="act-btn" data-act="free" id="act-free">프리다이빙</button>
+      <button type="button" class="act-btn" data-act="snork" id="act-snork">스노클</button>
+      <button type="button" class="act-btn" data-act="surf" id="act-surf">서핑</button>
+    </nav>
+  </header>
+
+  <!-- Desktop Top-Right Utilities -->
+  <div id="top-right-tools">
+    <button type="button" class="tool-pill icon-only" id="btn-gps" title="내 위치로 이동" aria-label="내 위치로 이동">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4.5 20.3l.7.7L12 18l6.8 3 .7-.7z"/></svg>
+    </button>
+    <button type="button" class="tool-pill num" id="btn-unit" title="섭씨/화씨 전환">°C</button>
+    <button type="button" class="tool-pill" id="btn-lang" title="언어 전환">KO</button>
+    <a href="/" class="tool-pill" id="btn-legacy" title="기존 otemp.app 화면과 비교">기존 화면</a>
+  </div>
+
+  <!-- Right Zoom Controls -->
+  <div id="zoom-rail" aria-label="지도 확대 축소">
+    <button type="button" id="btn-zoom-in" aria-label="확대">+</button>
+    <button type="button" id="btn-zoom-out" aria-label="축소">−</button>
+  </div>
+
+  <!-- Desktop Dock Re-open Trigger -->
+  <button type="button" id="dock-reopen-btn" aria-label="브리핑 패널 열기">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 18l6-6-6-6"/></svg>
+    <span id="reopen-spot-name">브리핑 열기</span>
+  </button>
+
+  <!-- Left Floating Briefing Dock (Desktop) / 3-Snap Draggable Bottom Sheet (Mobile) -->
+  <aside id="briefing-dock" class="snap-half" aria-label="포인트 입수 브리핑">
+    <div class="sheet-handle-zone" id="sheet-handle" aria-label="패널 높이 조절">
+      <div class="sheet-handle-bar"></div>
+    </div>
+
+    <!-- Real-time Marine Advisory / Typhoon Banner -->
+    <div id="alert-banner" role="alert">
+      <div class="alert-left">
+        <span aria-hidden="true">⚠️</span>
+        <span class="alert-text" id="alert-text"></span>
+      </div>
+      <span class="num" id="alert-count"></span>
+    </div>
+
+    <!-- 1-Second Decision Hero -->
+    <section class="dock-hero">
+      <div class="hero-top">
+        <div class="hero-title-group">
+          <h1 class="hero-title" id="spot-title">포인트 불러오는 중...</h1>
+          <div class="hero-sub">
+            <span id="spot-region">—</span>
+            <span class="src-pill" id="spot-src-pill"><span class="src-dot"></span><span id="spot-src-txt">Live</span></span>
+          </div>
+        </div>
+        <div class="hero-actions">
+          <button type="button" class="icon-btn" id="btn-fav" title="즐겨찾기" aria-label="즐겨찾기">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><polygon points="12 2 15.1 8.3 22 9.3 17 14.1 18.2 21 12 17.8 5.8 21 7 14.1 2 9.3 8.9 8.3 12 2"/></svg>
+          </button>
+          <button type="button" class="icon-btn" id="btn-share" title="링크 복사" aria-label="링크 복사">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          </button>
+          <button type="button" class="icon-btn btn-collapse-desktop" id="btn-dock-collapse" title="지도 넓게 보기" aria-label="패널 접기">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M15 18l-6-6 6-6"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Mobile Peek Summary (visible only when collapsed on mobile) -->
+      <div class="peek-metrics" id="peek-metrics">
+        <span id="peek-verdict" style="font-weight:700;color:var(--sig-good)">입수 쾌적</span>
+        <span>수온 <strong id="peek-temp">--</strong></span>
+        <span>수면 <strong id="peek-wave">--</strong></span>
+        <span>조석 <strong id="peek-tide">--</strong></span>
+      </div>
+
+      <!-- 1-Second Go / No-Go Verdict -->
+      <div class="verdict-strip" id="verdict-strip">
+        <span class="verdict-badge" id="verdict-badge"><span class="verdict-dot"></span><span id="verdict-label">분석 중</span></span>
+        <span class="verdict-summary" id="verdict-summary">실시간 해양·기상 데이터를 불러오고 있습니다.</span>
+      </div>
+
+      <!-- 4 Core Telemetry Cards -->
+      <div class="kpi-grid">
+        <div class="kpi-cell">
+          <div class="kpi-label"><span id="lbl-k-temp">표층 수온</span><span id="kpi-suit-tag" class="num">—</span></div>
+          <div class="kpi-value num" id="kpi-temp">--<span class="kpi-unit">°C</span></div>
+          <div class="kpi-note" id="kpi-temp-note">권장 슈트 계산 중</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label"><span id="lbl-k-wave">수면 · 해안 쇄파</span><span id="kpi-swell-tag" class="num">—</span></div>
+          <div class="kpi-value num" id="kpi-wave">--<span class="kpi-unit">m</span></div>
+          <div class="kpi-note" id="kpi-wave-note">너울 분석 중</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label"><span id="lbl-k-wind">바람 · 시야</span><span id="kpi-wind-dir" class="num">—</span></div>
+          <div class="kpi-value num" id="kpi-wind">--<span class="kpi-unit">m/s</span></div>
+          <div class="kpi-note" id="kpi-wind-note">돌풍 · 위성 시야</div>
+        </div>
+        <div class="kpi-cell">
+          <div class="kpi-label"><span id="lbl-k-tide">조석 · 조류</span><span id="kpi-cur-tag" class="num">—</span></div>
+          <div class="kpi-value num" id="kpi-tide">--<span class="kpi-unit">m</span></div>
+          <div class="kpi-note" id="kpi-tide-note">수심도 자동 보정</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4-Tab Segmented Navigation (Short labels, never wraps) -->
+    <nav class="dock-tabs" role="tablist" aria-label="상세 정보 탭">
+      <button type="button" class="dock-tab active" role="tab" aria-selected="true" data-tab="forecast" id="tab-forecast">예보</button>
+      <button type="button" class="dock-tab" role="tab" aria-selected="false" data-tab="depth" id="tab-depth">수심·수온</button>
+      <button type="button" class="dock-tab" role="tab" aria-selected="false" data-tab="season" id="tab-season">연간</button>
+      <button type="button" class="dock-tab" role="tab" aria-selected="false" data-tab="shops" id="tab-shops">샵·정보</button>
+    </nav>
+
+    <!-- Scrollable Tab Content -->
+    <div class="dock-body">
+      <!-- Tab 1: Hourly Forecast + Interactive Tide Scrubber -->
+      <div class="tab-pane active" id="pane-forecast" role="tabpanel">
+        <div class="fc-toolbar">
+          <div class="fc-hint" id="fc-hint">시간 칸을 누르면 지도 <strong>조석 보정 수심</strong>이 연동됩니다</div>
+          <div class="step-pills">
+            <button type="button" class="step-pill active" data-step="3" id="step-3h">3시간</button>
+            <button type="button" class="step-pill" data-step="1" id="step-1h">1시간</button>
+          </div>
+        </div>
+        <div class="fc-scroll" id="fc-scroll">
+          <table class="fc-table" id="fc-table"><tbody><tr><td style="padding:24px;color:var(--ink-muted)">실시간 예보 불러오는 중...</td></tr></tbody></table>
+        </div>
+        <div class="tide-card">
+          <div class="tide-head">
+            <span class="tide-head-title" id="lbl-tide-curve">48시간 조석 곡선 (수심 라벨 연동)</span>
+            <span class="tide-live-readout" id="tide-live-readout">—</span>
+          </div>
+          <svg id="tide-svg" viewBox="0 0 360 76" preserveAspectRatio="none" aria-label="조석 그래프"></svg>
+          <div class="tide-extrema" id="tide-extrema"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: HYCOM 3D Depth-Temperature Profile -->
+      <div class="tab-pane" id="pane-depth" role="tabpanel">
+        <div class="profile-card">
+          <div class="profile-meta">
+            <span class="profile-title" id="lbl-prof-title">수심별 수온 프로파일 (표층 실측 보정)</span>
+            <span class="profile-src num" id="hycom-src">HYCOM 3D</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="depthChart"></canvas>
+          </div>
+          <div class="thermo-callout" id="thermo-callout">수심별 3D 해양 모델 데이터를 불러오고 있습니다.</div>
+          <div class="depth-suit-rows" id="depth-suit-rows"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Seasonal / Monthly Guide -->
+      <div class="tab-pane" id="pane-season" role="tabpanel">
+        <div class="profile-card">
+          <div class="profile-meta">
+            <span class="profile-title" id="lbl-season-title">월별 평균 수온 · 추천 시즌</span>
+            <span class="profile-src" id="season-best-tag">—</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="seasonChart"></canvas>
+          </div>
+          <p class="season-note" id="season-note"></p>
+        </div>
+      </div>
+
+      <!-- Tab 4: Nearby Dive Shops & Bathymetry Provenance -->
+      <div class="tab-pane" id="pane-shops" role="tabpanel">
+        <div class="search-sec-title" id="lbl-nearby-shops">가까운 다이브샵 · 풀장</div>
+        <div class="shop-list" id="shop-list"></div>
+        <div class="spot-meta-card" id="spot-meta-card"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Bottom-Right Exposed Layer Toggles -->
+  <div id="layer-dock" role="toolbar" aria-label="지도 레이어 전환">
+    <button type="button" class="layer-toggle on" id="ly-depth" title="정밀 수심 등심선 및 조석 보정 수심">
+      <span class="lt-dot"></span>
+      <span id="lbl-ly-depth">수심도</span>
+      <span class="lt-sub" id="ly-depth-src">Z12+</span>
+    </button>
+    <button type="button" class="layer-toggle on" id="ly-current" title="지형 반영 연안 조류 화살표">
+      <span class="lt-dot"></span>
+      <span id="lbl-ly-cur">조류</span>
+    </button>
+    <button type="button" class="layer-toggle" id="ly-shops" title="다이브샵·풀장 표시">
+      <span class="lt-dot"></span>
+      <span id="lbl-ly-shops">샵</span>
+    </button>
+    <button type="button" class="layer-toggle on alert-dot" id="ly-storms" title="태풍·해상특보 표시">
+      <span class="lt-dot"></span>
+      <span id="lbl-ly-storms">특보</span>
+      <span class="lt-sub" id="ly-storm-cnt"></span>
+    </button>
+    <button type="button" class="layer-toggle" id="ly-info" title="출처 및 면책 안내" aria-label="면책 및 출처 안내">ⓘ</button>
+  </div>
+
+  <!-- Compact Legal / Data Provenance Popover -->
+  <div id="info-popover" role="dialog" aria-label="데이터 출처 및 면책 안내">
+    <strong>otemp.app 데이터 안내</strong>
+    수심도(NOAA BAG 멀티빔 · KHOA · EMODnet · GMRT + OSM/ACA 지형 합성), 수온·파고·조석(NOAA · Open-Meteo · HYCOM 3D), 태풍·해상특보를 통합 제공합니다.<br><br>
+    관측·예측 자료는 참고용이며 항해 및 극한 해양 활동의 안전 판단 책임은 이용자에게 있습니다.
+    <div style="margin-top:8px;display:flex;gap:12px">
+      <a href="/guide/" style="color:var(--accent-ocean);text-decoration:none;font-weight:600">이용 안내</a>
+      <a href="/spot/" target="_blank" rel="noopener" style="color:var(--accent-ocean);text-decoration:none;font-weight:600">포인트 등록</a>
+      <a href="/" style="color:var(--ink-secondary);text-decoration:none">기존 화면 보기</a>
+    </div>
+  </div>
+
+  <script src="/js/redesign.js?v=1"></script>
+</body>
+</html>

@@ -38,7 +38,7 @@
       kTemp: '표층 수온', kWave: '수면 · 해안 쇄파', kWind: '바람 · 시야', kTide: '조석 · 조류',
       fcHint: '시간 칸을 누르면 지도 <strong>조석 보정 수심</strong>이 연동됩니다',
       tideCurve: '48시간 조석 곡선 (수심 라벨 연동)',
-      profTitle: '수심별 수온 프로파일 (표층 실측 보정)',
+      profTitle: '수심별 수온 (표층 보정)',
       seasonTitle: '월별 평균 수온 · 추천 시즌',
       nearbyShops: '가까운 다이브샵 · 풀장',
       verdicts: { good: '입수 쾌적', warn: '주의 필요', bad: '입수 비권장' },
@@ -55,7 +55,7 @@
       kTemp: 'Surface Temp', kWave: 'Surface · Surf Break', kWind: 'Wind · Visibility', kTide: 'Tide · Current',
       fcHint: 'Tap any hour to preview <strong>tide-adjusted depth</strong> on the chart',
       tideCurve: '48h Tide Curve (synced to depth labels)',
-      profTitle: '3D Water Temp by Depth (Surface-calibrated)',
+      profTitle: 'Temp by Depth (Calibrated)',
       seasonTitle: 'Monthly Avg Sea Temp & Best Season',
       nearbyShops: 'Nearby Dive Shops & Pools',
       verdicts: { good: 'Great Conditions', warn: 'Use Caution', bad: 'Not Recommended' },
@@ -518,10 +518,10 @@
 
     let count = 0;
     for (const sp of ordered) {
-      if (count >= 42) break;
+      if (count >= 38) break;
       const isAct = S.spot && sp.no === S.spot.no;
       const pt = map.latLngToContainerPoint([sp.lat, sp.lon]);
-      if (!isAct && placed.some(p => p.distanceTo(pt) < minGap)) continue;
+      if (!isAct && placed.some(p => Math.abs(p.x - pt.x) < (z >= 13 ? 118 : 96) && Math.abs(p.y - pt.y) < 28)) continue;
       placed.push(pt);
       count++;
       const label = z >= 10 || isAct ? `<span class="ot-spot-tag">${spotName(sp)}</span>` : '';
@@ -626,7 +626,7 @@
     S.visM = null;
     $('spot-title').textContent = spotName(sp);
     $('reopen-spot-name').textContent = spotName(sp);
-    $('spot-region').textContent = `${sp.country || ''} · ${sp.lat.toFixed(3)}°, ${sp.lon.toFixed(3)}°`;
+    $('spot-region').textContent = [sp.country, `${sp.lat.toFixed(3)}°, ${sp.lon.toFixed(3)}°`].filter(Boolean).join(' · ');
     $('spot-src-txt').textContent = sp.network || 'Marine Model';
     updateFavBtn();
 
@@ -924,10 +924,14 @@
     $('hycom-src').textContent = `HYCOM 3D · ${S.hycom.time || ''}`;
 
     const tc = S.hycom.tc;
-    if (tc && tc.drop >= 1.0) {
+    if (tc && tc.drop >= 1.0 && tc.top <= 45) {
       callout.innerHTML = S.lang === 'ko'
         ? `<strong>수온약층 감지 (${tc.top}~${tc.base}m)</strong> — 구간 내 약 ${tc.drop.toFixed(1)}°C 하강. 심수 다이빙 시 보온을 한 단계 높이세요.`
-        : `<strong>Thermocline (${tc.top}–${tc.base}m)</strong> — ~${tc.drop.toFixed(1)}°C drop detected.`;
+        : `<strong>Thermocline (${tc.top}–${tc.base}m)</strong> — ~${tc.drop.toFixed(1)}°C drop in diving range.`;
+    } else if (tc && tc.drop >= 1.0) {
+      callout.innerHTML = S.lang === 'ko'
+        ? `<strong>다이빙 수심(0~40m) 균일</strong> — 수온약층은 심층(${tc.top}~${tc.base}m)에 위치해 레저 다이빙 구간은 안정적입니다.`
+        : `<strong>Uniform 0–40m zone</strong> — Thermocline starts deeper (${tc.top}–${tc.base}m).`;
     } else {
       callout.textContent = S.lang === 'ko'
         ? '0~40m 구간 수온이 균일해 뚜렷한 수온약층이 없습니다.'

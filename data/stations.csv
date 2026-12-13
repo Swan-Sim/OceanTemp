@@ -257,3 +257,17 @@ no,country,name,label,lat,lon,network,depth,show
 266,South Korea,안양천 관측지점,안양천,37.5360,126.8830,River/Seoul,N,Y
 267,South Korea,중랑천 관측지점,중랑천,37.5440,127.0230,River/Seoul,N,Y
 268,South Korea,탄천 관측지점,탄천,37.5150,127.0710,River/Seoul,N,Y
+2024,United States,"Target Rock (Morro Bay)",Target Rock,35.3696,-120.8648,NOAA/SCCOOS,Y,Y
+2025,United States,"Spooner's Cove (Montaña de Oro)",Spooner's Cove,35.2747,-120.8902,NOAA/SCCOOS,Y,Y
+2026,United States,"Shell Beach (Pismo Beach)",Shell Beach,35.1526,-120.6656,NOAA/SCCOOS,Y,Y
+2027,United States,"Refugio State Beach (Santa Barbara)",Refugio Beach,34.4608,-120.0704,NOAA/SCCOOS,Y,Y
+2028,United States,"Tajiguas Beach (Santa Barbara)",Tajiguas,34.4616,-120.1000,NOAA/SCCOOS,Y,Y
+2029,United States,"Santa Cruz Island (Channel Islands)",Santa Cruz Is.,34.0496,-119.5535,NOAA/SCCOOS,Y,Y
+2030,United States,"Santa Rosa Island (Channel Islands)",Santa Rosa Is.,33.9985,-120.0320,NOAA/SCCOOS,Y,Y
+2031,United States,"San Miguel Island (Channel Islands)",San Miguel Is.,34.0510,-120.3525,NOAA/SCCOOS,Y,Y
+2032,United States,"Leo Carrillo State Beach (Malibu)",Leo Carrillo,34.0432,-118.9388,NOAA/SCCOOS,Y,Y
+2033,United States,"Point Dume (Malibu)",Point Dume,34.0005,-118.8058,NOAA/SCCOOS,Y,Y
+2034,United States,"Point Loma Kelp Forest (San Diego)",Point Loma,32.7140,-117.2630,NOAA/SCCOOS,Y,Y
+2035,Mexico,"Coronado Islands (Baja California)",Coronado Is.,32.4090,-117.2450,Beach/local,Y,Y
+2036,Mexico,"Punta Banda / La Bufadora (Ensenada)",Punta Banda,31.7245,-116.7175,Beach/local,Y,Y
+

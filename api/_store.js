@@ -18,6 +18,35 @@ const BUILTIN_SPOTS = [
   { no: 267, country: 'South Korea', name: '중랑천 관측지점', label: '중랑천', lat: 37.5440, lon: 127.0230, network: 'River/Seoul' },
   { no: 268, country: 'South Korea', name: '탄천 관측지점', label: '탄천', lat: 37.5150, lon: 127.0710, network: 'River/Seoul' }
 ];
+const SEED_CA_KEY = 'spots:seed:ca_dive_v1';
+const SEED_CA_SPOTS = [
+  { country: 'United States', region: 'Central Coast', name: 'Target Rock (Morro Bay)', label: 'Target Rock', lat: 35.3696, lon: -120.8648, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Target Rock (Morro Bay)', ko: '타겟 록 (모로베이)', es: 'Target Rock (Morro Bay)', zh: '塔吉特岩（莫羅灣）', ja: 'ターゲット・ロック（モロベイ）' } },
+  { country: 'United States', region: 'Central Coast', name: "Spooner's Cove (Montaña de Oro)", label: "Spooner's Cove", lat: 35.2747, lon: -120.8902, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: "Spooner's Cove (Montaña de Oro)", ko: '스푸너스 코브 (몬타냐 데 오로)', es: "Spooner's Cove (Montaña de Oro)", zh: '斯普納灣（蒙塔尼亞德奧羅）', ja: 'スプーナーズ・コーブ（モンターニャ・デ・オロ）' } },
+  { country: 'United States', region: 'Central Coast', name: 'Shell Beach (Pismo Beach)', label: 'Shell Beach', lat: 35.1526, lon: -120.6656, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Shell Beach (Pismo Beach)', ko: '쉘 비치 (피스모 비치)', es: 'Shell Beach (Pismo Beach)', zh: '貝殼海灘（皮斯莫海灘）', ja: 'シェル・ビーチ（ピズモ・ビーチ）' } },
+  { country: 'United States', region: 'Santa Barbara', name: 'Refugio State Beach (Santa Barbara)', label: 'Refugio Beach', lat: 34.4608, lon: -120.0704, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Refugio State Beach (Santa Barbara)', ko: '레푸지오 비치 (산타바바라)', es: 'Playa Estatal Refugio (Santa Bárbara)', zh: '雷富希奧州立海灘（聖巴巴拉）', ja: 'レフヒオ・ステートビーチ（サンタバーバラ）' } },
+  { country: 'United States', region: 'Santa Barbara', name: 'Tajiguas Beach (Santa Barbara)', label: 'Tajiguas', lat: 34.4616, lon: -120.1000, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Tajiguas Beach (Santa Barbara)', ko: '타히구아스 비치 (산타바바라)', es: 'Playa Tajiguas (Santa Bárbara)', zh: '塔希瓜斯海灘（聖巴巴拉）', ja: 'タヒグアス・ビーチ（サンタバーバラ）' } },
+  { country: 'United States', region: 'Channel Islands', name: 'Santa Cruz Island (Channel Islands)', label: 'Santa Cruz Is.', lat: 34.0496, lon: -119.5535, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Santa Cruz Island (Channel Islands)', ko: '산타크루즈 섬 (채널 아일랜즈)', es: 'Isla Santa Cruz (Islas del Canal)', zh: '聖克魯斯島（海峽群島）', ja: 'サンタクルーズ島（チャネル・アイランズ）' } },
+  { country: 'United States', region: 'Channel Islands', name: 'Santa Rosa Island (Channel Islands)', label: 'Santa Rosa Is.', lat: 33.9985, lon: -120.0320, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Santa Rosa Island (Channel Islands)', ko: '산타로사 섬 (채널 아일랜즈)', es: 'Isla Santa Rosa (Islas del Canal)', zh: '聖羅莎島（海峽群島）', ja: 'サンタローザ島（チャネル・アイランズ）' } },
+  { country: 'United States', region: 'Channel Islands', name: 'San Miguel Island (Channel Islands)', label: 'San Miguel Is.', lat: 34.0510, lon: -120.3525, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'San Miguel Island (Channel Islands)', ko: '산미겔 섬 (채널 아일랜즈)', es: 'Isla San Miguel (Islas del Canal)', zh: '聖米格爾島（海峽群島）', ja: 'サンミゲル島（チャネル・アイランズ）' } },
+  { country: 'United States', region: 'Malibu', name: 'Leo Carrillo State Beach (Malibu)', label: 'Leo Carrillo', lat: 34.0432, lon: -118.9388, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Leo Carrillo State Beach (Malibu)', ko: '레오 카리요 비치 (말리부)', es: 'Playa Estatal Leo Carrillo (Malibú)', zh: '利奧·卡里略州立海灘（馬里布）', ja: 'レオ・カリーリョ・ステートビーチ（マリブ）' } },
+  { country: 'United States', region: 'Malibu', name: 'Point Dume (Malibu)', label: 'Point Dume', lat: 34.0005, lon: -118.8058, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Point Dume (Malibu)', ko: '포인트 듐 (말리부)', es: 'Point Dume (Malibú)', zh: '杜姆岬（馬里布）', ja: 'ポイント・デューム（マリブ）' } },
+  { country: 'United States', region: 'San Diego', name: 'Point Loma Kelp Forest (San Diego)', label: 'Point Loma', lat: 32.7140, lon: -117.2630, network: 'NOAA/SCCOOS', depth: true,
+    names: { en: 'Point Loma Kelp Forest (San Diego)', ko: '포인트 로마 켈프 숲 (샌디에이고)', es: 'Bosque de Kelp Point Loma (San Diego)', zh: '洛馬角巨藻林（聖地牙哥）', ja: 'ポイント・ロマ・ケルプフォレスト（サンディエゴ）' } },
+  { country: 'Mexico', region: 'Baja California', name: 'Coronado Islands (Baja California)', label: 'Coronado Is.', lat: 32.4090, lon: -117.2450, network: 'Beach/local', depth: true,
+    names: { en: 'Coronado Islands (Baja California)', ko: '코로나도 제도 (바하 캘리포니아)', es: 'Islas Coronado (Baja California)', zh: '科羅納多群島（下加利福尼亞）', ja: 'コロナド諸島（バハ・カリフォルニア）' } },
+  { country: 'Mexico', region: 'Baja California', name: 'Punta Banda / La Bufadora (Ensenada)', label: 'Punta Banda', lat: 31.7245, lon: -116.7175, network: 'Beach/local', depth: true,
+    names: { en: 'Punta Banda / La Bufadora (Ensenada)', ko: '푼타 반다 · 라 부파도라 (엔세나다)', es: 'Punta Banda / La Bufadora (Ensenada)', zh: '蓬塔班達 / 噴水岩（恩塞納達）', ja: 'プンタ・バンダ／ラ・ブファドーラ（エンセナダ）' } }
+];
 // (아래 STATION_SHEET는 관리 페이지로 옮기기 전까지만 읽어요)
 const STATION_SHEET = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSN3HofGgc9HEUOIag-2EQpPnpJ9gZi2DTXLvu1t9LP3WAeAe-IYIFmJ6H_buloREnhfLsbWWRN9S9j/pub?output=csv';
 
@@ -222,10 +251,37 @@ let spotsMemo = null;
 async function allSpots(base, opts) {
   opts = opts || {};
   if (!opts.fresh && spotsMemo && Date.now() - spotsMemo.at < 60e3) return opts.hidden ? spotsMemo.list : spotsMemo.list.filter(s => s.show);
-  let list, migrated = false;
-  try { const [m] = await R(['GET', MIGRATED_KEY]); migrated = !!m; } catch (_) {}
-  if (migrated) list = Object.values(await hgetallJSON(K.spots)).map(normSpot).filter(Boolean);
-  else list = await legacySpots(base);
+  let list, migrated = false, seeded = true;
+  try { const [m, sd] = await R(['GET', MIGRATED_KEY], ['GET', SEED_CA_KEY]); migrated = !!m; seeded = !!sd; } catch (_) {}
+  if (migrated) {
+    const rawMap = await hgetallJSON(K.spots);
+    if (!seeded) {
+      try {
+        const [locked] = await R(['SET', SEED_CA_KEY, '1', 'NX']);
+        if (locked === 'OK') {
+          const existing = Object.values(rawMap);
+          let nextNo = Math.max(0, ...Object.keys(rawMap).map(Number).filter(Number.isFinite), ...BUILTIN_SPOTS.map(b => b.no)) + 1;
+          const cmds = [];
+          for (const sp of SEED_CA_SPOTS) {
+            const nmLow = sp.name.toLowerCase();
+            const dup = existing.some(e => (e && String(e.name || '').toLowerCase() === nmLow) ||
+              (e && Number.isFinite(+e.lat) && Number.isFinite(+e.lon) && Math.abs(+e.lat - sp.lat) < 0.006 && Math.abs(+e.lon - sp.lon) < 0.006));
+            if (dup) continue;
+            const rec = { ...normSpot({ ...sp, no: nextNo }), src: 'seed', created: Date.now() };
+            rawMap[String(nextNo)] = rec;
+            existing.push(rec);
+            cmds.push(['HSET', K.spots, String(nextNo), JSON.stringify(rec)]);
+            nextNo++;
+          }
+          if (cmds.length) {
+            cmds.push(['DEL', 'sp:list']);
+            await R(...cmds);
+          }
+        }
+      } catch (e) { console.warn('[spots] CA seed skipped:', e && e.message); }
+    }
+    list = Object.values(rawMap).map(normSpot).filter(Boolean);
+  } else list = await legacySpots(base);
   list.sort((a, b) => a.no - b.no);
   spotsMemo = { at: Date.now(), list, migrated };
   return opts.hidden ? list : list.filter(s => s.show);

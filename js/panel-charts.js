@@ -1044,19 +1044,22 @@
         // [ADD] 실제 수심별 수온(HYCOM 3D 해양 모델, /api/hycom): 받아지면 공식 추정 대신 이걸 그려요. 표층은 정점 실측 수온에 부드럽게 앵커링
         if (!st0._hy && !st0._hyBusy && st0.coords) { st0._hyBusy = true;
           fetch(`/api/hycom?lat=${st0.coords[1]}&lon=${st0.coords[0]}`).then(r => r.json()).catch(() => ({ ok: false })).then(j => { st0._hy = j; st0._hyBusy = false; if (activeMode === 'depth' && selectedStation === st0) updateChart(); }); }
+        const hc0 = st0._hourlyCache;
+        const liveNowT = hc0 && hc0.temp && hc0.temp.length ? interpAt(hc0.temp, hc0.nowLocalMs) : null;
+        const liveSurfT = Number.isFinite(liveNowT) ? +liveNowT.toFixed(1) : st0.curTemp;
         let data, anchorBias = 0;
         if (hy) { // 이 정점 근처 최대 수심(알면)까지만, 모르면 100m까지(연안 다이빙 범위)
           const lim = Math.max(30, Math.min(300, dep && dep.max1k ? dep.max1k + 10 : 100)), idx = hy.depths.map((d, i) => i).filter(i => hy.depths[i] <= lim && hy.temps[i] != null);
           const surf0 = hy.temps[0];
-          const rawBias = (Number.isFinite(st0.curTemp) && surf0 != null) ? (st0.curTemp - surf0) : 0;
-          anchorBias = Math.abs(rawBias) <= 5 ? rawBias : 0; // 5°C 이내 편차만 부드럽게 보정(센서 이상 방어)
+          const rawBias = (Number.isFinite(liveSurfT) && surf0 != null) ? (liveSurfT - surf0) : 0;
+          anchorBias = Math.abs(rawBias) <= 6 ? rawBias : 0; // 6°C 이내 편차만 부드럽게 보정(센서 이상 방어)
           hy._anchored = Math.abs(anchorBias) >= 0.15;
           hy._bias = +anchorBias.toFixed(1);
           const depths = idx.map(i => hy.depths[i]);
           const profile = idx.map(i => +(hy.temps[i] + anchorBias * Math.exp(-hy.depths[i] / 40)).toFixed(2));
           data = { depths, profile };
           renderModeHead(true);
-        } else data = getDepthProfile(selectedStation.curTemp, selectedStation.isBeach, dep && dep.max1k);
+        } else data = getDepthProfile(liveSurfT, selectedStation.isBeach, dep && dep.max1k);
         // [ADD] 수온약층 표시: HYCOM이면 실제 계산한 위·아래 경계(기울기 0.08°C/m 이상일 때만), 못 받았으면 표층 20°C 이상일 때 30m부터를 모델 추정으로.
         //  ("수온약층"과 "클로로필 최대층(SCM)"은 같은 층이 아니라서 이름은 수온약층만 써요)
         let scm = null;

@@ -139,7 +139,7 @@ async function coopsDaily(id, refresh) {
     `https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?station=${id}&product=water_temperature&units=metric&time_zone=lst_ldt&format=json&application=OceanTemp&interval=h&begin_date=${ymd(now - (i + 1) * Y + 86400e3)}&end_date=${ymd(now - i * Y)}`, 25000
   ).then(t => JSON.parse(t)).catch(() => null)));
   const by = {};
-  parts.forEach(j => ((j && j.data) || []).forEach(o => { const v = +o.v; if (!Number.isFinite(v) || v < -3 || v > 40) return; const d = String(o.t).slice(0, 10).replace(/-/g, ''); (by[d] = by[d] || []).push(v); }));
+  parts.forEach(j => ((j && j.data) || []).forEach(o => { if (o.v == null || String(o.v).trim() === '') return; const v = +o.v; if (!Number.isFinite(v) || v < -3 || v > 40) return; const d = String(o.t).slice(0, 10).replace(/-/g, ''); (by[d] = by[d] || []).push(v); }));
   const days = {};
   Object.entries(by).forEach(([d, a]) => {
     if (a.length >= 6 && Math.max(...a) - Math.min(...a) < 0.05) return; // 멈춘 센서

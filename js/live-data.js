@@ -908,18 +908,31 @@
         wlSt ? coopsGet(wlSt.id, 'predictions', `&datum=MSL&interval=hilo&begin_date=${futureFrom}&range=${futureHours}`) : null,
         buoy ? fetchJSON(`/api/noaa?svc=ndbc&id=${buoy.id}`, 20000, 0).catch(() => null) : null
       ]);
+      const fnum = (s) => (s != null && String(s).trim() !== '' && Number.isFinite(+s)) ? +s : null;
+      const okTemp = (x, v) => { if (v == null || v < -2.5 || v > 36) return false; const m = interpAt(d.temp, x); return m == null || Math.abs(v - m) <= 6; };
       const raw = [];
-      (lev && lev.data || []).forEach(r => raw.push({ x: localStrToX(r.t), tide: +r.v }));
-      (tmp && tmp.data || []).forEach(r => raw.push({ x: localStrToX(r.t), wt: +r.v }));
-      (wnd && wnd.data || []).forEach(r => raw.push({ x: localStrToX(r.t), ws: +r.s, wd: +r.d, gust: +r.g }));
+      let validCoopsTemp = 0;
+      (lev && lev.data || []).forEach(r => { const v = fnum(r.v); if (v != null) raw.push({ x: localStrToX(r.t), tide: v }); });
+      (tmp && tmp.data || []).forEach(r => {
+        const v = fnum(r.v), x = localStrToX(r.t);
+        if (okTemp(x, v)) { raw.push({ x, wt: v }); validCoopsTemp++; }
+      });
+      (wnd && wnd.data || []).forEach(r => {
+        const ws = fnum(r.s), wd = fnum(r.d), gust = fnum(r.g);
+        if (ws != null && wd != null) raw.push({ x: localStrToX(r.t), ws, wd, gust });
+      });
       // NDBC 시각은 UTC → 이 정점의 현지 시각으로 (표와 같은 기준)
       const offset = Math.round((d.nowLocalMs - Date.now()) / 900e3) * 900e3;
-      const hasCoopsTemp = !!(tmp && tmp.data && tmp.data.length);
-      (nd && nd.ok && nd.rows || []).forEach(r => raw.push({
-        x: r.t + offset, wv: r.wvht, per: r.dpd,
-        swh: r.swh, swp: r.swp, swd: r.swd, wwh: r.wwh, wwp: r.wwp, wwd: r.wwd, mwd: r.mwd,
-        ...(hasCoopsTemp ? {} : { wt: r.wtmp })
-      }));
+      const hasCoopsTemp = validCoopsTemp >= 3;
+      (nd && nd.ok && nd.rows || []).forEach(r => {
+        const x = r.t + offset;
+        const wt = (!hasCoopsTemp && okTemp(x, r.wtmp)) ? r.wtmp : undefined;
+        raw.push({
+          x, wv: r.wvht, per: r.dpd,
+          swh: r.swh, swp: r.swp, swd: r.swd, wwh: r.wwh, wwp: r.wwp, wwd: r.wwd, mwd: r.mwd,
+          ...(wt !== undefined ? { wt } : {})
+        });
+      });
       const hourly = toHourly(raw);
       const sources = [];
       if (wlSt && lev) sources.push({ kind: 'coops', name: wlSt.name, dist: wlSt.dist });
@@ -927,8 +940,8 @@
       if (buoy && nd && nd.ok && nd.rows.length) sources.push({ kind: 'ndbc', name: buoy.id, dist: buoy.dist });
       if (!sources.length) return null;
       // 조석 예측(NOAA 공식, 평균해면 기준) → 앞으로의 조위도 모델 대신 이걸로
-      const predSeries = (pred && pred.predictions || []).map(p => ({ x: localStrToX(p.t), y: +(+p.v).toFixed(2) }));
-      const hiloList = (hilo && hilo.predictions || []).map(p => ({ x: localStrToX(p.t), y: +(+p.v).toFixed(2), type: p.type === 'H' ? 'high' : 'low' }));
+      const predSeries = (pred && pred.predictions || []).map(p => ({ x: localStrToX(p.t), y: +(+p.v).toFixed(2) })).filter(p => Number.isFinite(p.y));
+      const hiloList = (hilo && hilo.predictions || []).map(p => ({ x: localStrToX(p.t), y: +(+p.v).toFixed(2), type: p.type === 'H' ? 'high' : 'low' })).filter(p => Number.isFinite(p.y));
       return { hourly, sources, tideIsMsl: true, predSeries, hiloList };
     }
 
@@ -1014,7 +1027,9 @@
         d._tidePred = true;
       }
       if (jma && jma.ok) applyJmaTide(d, jma, h.tide);
-      if (h.temp.length) st.curTemp = +h.temp[h.temp.length - 1].y.toFixed(1);
+      const nowT = interpAt(d.temp, d.nowLocalMs);
+      if (nowT != null) st.curTemp = +nowT.toFixed(1);
+      else if (h.temp.length) st.curTemp = +h.temp[h.temp.length - 1].y.toFixed(1);
       return true;
     }
 
@@ -1080,7 +1095,7 @@
           get(`/api/noaa?svc=wtclim&id=${p.id}`, 40000), get(`/api/noaa?svc=wtyears&id=${p.id}`, 40000)
         ]);
         const by = {};
-        ((r && r.data) || []).forEach(o => { const v = +o.v; if (!Number.isFinite(v) || v < -3 || v > 40) return; const d = String(o.t).slice(0, 10); (by[d] = by[d] || []).push(v); });
+        ((r && r.data) || []).forEach(o => { if (o.v == null || String(o.v).trim() === '') return; const v = +o.v; if (!Number.isFinite(v) || v < -3 || v > 40) return; const d = String(o.t).slice(0, 10); (by[d] = by[d] || []).push(v); });
         const rows = Object.keys(by).sort()
           .filter(d => !(by[d].length >= 6 && Math.max(...by[d]) - Math.min(...by[d]) < 0.05)) // 멈춘 센서
           .map(d => ({ d, t: +(by[d].reduce((a, b) => a + b, 0) / by[d].length).toFixed(2) }));

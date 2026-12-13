@@ -9,9 +9,25 @@ const BASE = process.env.HYCOM_BASE || 'https://tds.hycom.org/thredds/dodsC/GLBy
 const VAR = process.env.HYCOM_VAR || 'water_temp';
 
 async function getText(url, ms = 20000) {
-  const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
-  try { const r = await fetch(url, { signal: c.signal, headers: { 'User-Agent': 'otemp.app depth profile' } }); if (!r.ok) throw new Error('HYCOM HTTP ' + r.status); return await r.text(); }
-  finally { clearTimeout(tm); }
+  let lastErr;
+  for (let i = 0; i < 2; i++) {
+    const c = new AbortController(), tm = setTimeout(() => c.abort(), ms);
+    try {
+      const r = await fetch(url, { signal: c.signal, headers: { 'User-Agent': 'otemp.app depth profile' } });
+      if ((r.status === 400 || r.status >= 500) && i === 0) {
+        clearTimeout(tm);
+        lastErr = new Error('HYCOM HTTP ' + r.status);
+        await new Promise(w => setTimeout(w, 350));
+        continue;
+      }
+      if (!r.ok) throw new Error('HYCOM HTTP ' + r.status);
+      return await r.text();
+    } catch (e) {
+      lastErr = e;
+      if (i === 0) await new Promise(w => setTimeout(w, 350));
+    } finally { clearTimeout(tm); }
+  }
+  throw lastErr || new Error('HYCOM fetch failed');
 }
 // ascii 응답에서 "값 목록" 줄들만: 머리줄([...] 크기 표시)과 구분선(----)을 뺀 숫자 줄
 function numsAfterHeader(txt) {
@@ -33,12 +49,17 @@ function dims(dds) { // "Float32 water_temp[time = 12][depth = 40][lat = 4251][l
   const o = {}; (m[1].match(/\[[^\]]+\]/g) || []).forEach(s => { const k = /\[\s*(\w+)\s*=\s*(\d+)/.exec(s); if (k) o[k[1]] = +k[2]; }); return o;
 }
 const memo = {};
-async function axis(name, n) { // 좌표 목록(변하지 않으니 저장해 두고 재사용)
-  const key = `hy:ax:${BASE}:${name}:${n}`; if (memo[key]) return memo[key];
-  try { const [{ result }] = await redisPipeline([['GET', key]]); if (result) return (memo[key] = JSON.parse(result)); } catch (_) {}
+async function axis(name, n) { // 좌표 목록(위·경도·수심은 변하지 않으니 저장해 두고 재사용, time* 축은 최신 유지)
+  const isTime = /^time\d*$/i.test(name);
+  const key = `hy:ax:${BASE}:${name}:${n}`;
+  if (!isTime && memo[key]) return memo[key];
+  if (isTime && memo[key] && Date.now() - memo[key].at < 1800e3) return memo[key].arr;
+  if (!isTime) { try { const [{ result }] = await redisPipeline([['GET', key]]); if (result) return (memo[key] = JSON.parse(result)); } catch (_) {} }
   const arr = numsAfterHeader(await getText(`${BASE}.ascii?${name}[0:1:${n - 1}]`, 25000));
   if (arr.length !== n) throw new Error(`axis ${name}: ${arr.length}/${n}`);
-  memo[key] = arr; if (name !== 'time') { try { await redisPipeline([['SET', key, JSON.stringify(arr), 'EX', String(30 * 86400)]]); } catch (_) {} }
+  if (isTime) { memo[key] = { arr, at: Date.now() }; return arr; }
+  memo[key] = arr;
+  try { await redisPipeline([['SET', key, JSON.stringify(arr), 'EX', String(30 * 86400)]]); } catch (_) {}
   return arr;
 }
 const nearest = (a, v) => { let lo = 0, hi = a.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (a[m] <= v) lo = m; else hi = m; } return Math.abs(a[lo] - v) <= Math.abs(a[hi] - v) ? lo : hi; };
@@ -52,12 +73,12 @@ function thermocline(depths, temps, minGrad = 0.08) {
   return { top: depths[a], base: depths[b + 1], mid: Math.round((depths[mx.i] + depths[mx.i + 1]) / 2), grad: +mx.v.toFixed(2), drop: +(temps[a] - temps[b + 1]).toFixed(1) };
 }
 
-async function timeOrigin() {
-  const key = `hy:t0:${BASE}`;
+async function timeOrigin(tDim = 'time') {
+  const key = `hy:t0:${BASE}:${tDim}`;
   if (memo[key] && Date.now() - memo[key].at < 3600e3) return memo[key].ms;
   try {
     const das = await getText(BASE + '.das', 12000);
-    const blk = (/time\s*\{[\s\S]*?\}/.exec(das) || [''])[0];
+    const blk = (new RegExp('\\b' + tDim + '\\s*\\{[\\s\\S]*?\\}').exec(das) || [''])[0];
     const m = /hours since\s+([\d\-]+)[ T]([\d:]+)/i.exec(blk);
     if (m) {
       const ms = Date.parse(`${m[1]}T${m[2]}Z`);
@@ -68,10 +89,12 @@ async function timeOrigin() {
 }
 
 async function profile(lat, lon) {
-  const [dds, t0Ms] = await Promise.all([getText(BASE + '.dds'), timeOrigin()]);
-  const dd = dims(dds), nt = dd.time, nd = dd.depth, nla = dd.lat, nlo = dd.lon;
+  const dds = await getText(BASE + '.dds');
+  const dd = dims(dds);
+  const tDim = Object.keys(dd).find(k => /^time\d*$/i.test(k));
+  const nt = tDim ? dd[tDim] : 0, nd = dd.depth, nla = dd.lat, nlo = dd.lon;
   if (!(nt && nd && nla && nlo)) throw new Error('dims ' + JSON.stringify(dd));
-  const [la, lo, dep, tm] = await Promise.all([axis('lat', nla), axis('lon', nlo), axis('depth', nd), axis('time', nt)]);
+  const [t0Ms, la, lo, dep, tm] = await Promise.all([timeOrigin(tDim), axis('lat', nla), axis('lon', nlo), axis('depth', nd), axis(tDim, nt)]);
   const lon2 = lo[0] >= 0 && lo[lo.length - 1] > 180 ? ((lon % 360) + 360) % 360 : lon;
   const i0 = nearest(la, lat), j0 = nearest(lo, lon2);
   const nowH = (Date.now() - t0Ms) / 3600e3;
@@ -114,7 +137,7 @@ async function profile(lat, lon) {
 module.exports = async function handler(req, res) {
   const lat = +req.query.lat, lon = +req.query.lon;
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 80 || Math.abs(lon) > 180) return res.status(400).json({ ok: false, error: 'bad_coords' });
-  const key = `hy:v2:${lat.toFixed(1)}_${lon.toFixed(1)}`;
+  const key = `hy:v3:${lat.toFixed(1)}_${lon.toFixed(1)}`;
   res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate=21600');
   try { const [{ result }] = await redisPipeline([['GET', key]]); if (result) { const o = JSON.parse(result); if (Date.now() - o.at < 6 * 3600e3) return res.status(200).json(o); } } catch (_) {}
   try {

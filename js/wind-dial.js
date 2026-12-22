@@ -101,6 +101,28 @@
       for (const p of arr) { const dd = Math.abs(p.x - x); if (dd < bd) { bd = dd; best = p; } }
       return bd <= (maxGap || 3 * 3600e3) ? best : null;
     }
+    // [ADD] 30분 간격 조회 시 1시간 조류 자료 사이를 벡터(u,v) 선형 보간 (전류 직후 방향·세기 스냅 오차 제거)
+    function windDialCurrentInterp(arr, x) {
+      if (!arr || !arr.length) return null;
+      let a = null, b = null;
+      for (const p of arr) {
+        if (p.x <= x && (!a || p.x > a.x)) a = p;
+        if (p.x >= x && (!b || p.x < b.x)) b = p;
+      }
+      if (!a || !b || a === b || b.x - a.x > 3 * 3600e3 || a.speed == null || a.to == null || b.speed == null || b.to == null) {
+        return windDialNearest(arr, x);
+      }
+      const f = (x - a.x) / (b.x - a.x), r = Math.PI / 180;
+      const mix = (p, q) => {
+        const u = p.speed * Math.sin(p.to * r) * (1 - f) + q.speed * Math.sin(q.to * r) * f;
+        const v = p.speed * Math.cos(p.to * r) * (1 - f) + q.speed * Math.cos(q.to * r) * f;
+        return { speed: Math.hypot(u, v), to: (Math.atan2(u, v) / r + 360) % 360 };
+      };
+      const m = mix(a, b);
+      const out = Object.assign({}, f < 0.5 ? a : b, { x, speed: +m.speed.toFixed(3), to: m.to });
+      if (a.bg && b.bg && a.bg.speed != null && a.bg.to != null && b.bg.speed != null && b.bg.to != null) out.bg = mix(a.bg, b.bg);
+      return out;
+    }
     const windDialDir16 = (deg) => {
       const ko = ['북', '북북동', '북동', '동북동', '동', '동남동', '남동', '남남동', '남', '남남서', '남서', '서남서', '서', '서북서', '북서', '북북서'];
       const en = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
@@ -268,14 +290,14 @@
       const show = inMap && d && (d.wind.length || d.waves.length || (d.current || []).length);
       if (!show) { if (windDialMarker && map) { map.removeLayer(windDialMarker); } windDialMarker = null; if (window.currentTerrainField) currentTerrainField(null, null); return; }
       const w = windDialNearest(d.wind, x), v = windDialNearest(d.waves, x);
-      const cs0 = windDialSurfaceFix(windDialNearest(d.current, x), w, st.coords[1]);
+      const cs0 = windDialSurfaceFix(windDialCurrentInterp(d.current, x), w, st.coords[1]);
       let cs = cs0, c5 = windDialCurrentAt(cs0, w, st.coords[1], 5), c30 = windDialCurrentAt(cs0, w, st.coords[1], 30);
       // [ADD] 섬 주변 지형 반영(js/current-terrain.js): 정점 자리 흐름을 다시 계산 + 지도에 섬 둘레 흐름 화살표
       if (window.currentTerrainAdjust) { c5 = currentTerrainAdjust(st, c5); c30 = currentTerrainAdjust(st, c30); cs = currentTerrainAdjust(st, cs0); }
       if (window.currentTerrainField) currentTerrainField(st, cs0);
       const isNow = Math.abs(x - d.nowLocalMs) < 1.5 * 3600e3;
       const dt = new Date(x), ko = typeof lang !== 'undefined' && lang === 'ko';
-      const timeLabel = isNow ? (ko ? '지금' : 'Now') : `${dt.getUTCMonth() + 1}/${dt.getUTCDate()} ${String(dt.getUTCHours()).padStart(2, '0')}:00`;
+      const timeLabel = isNow ? (ko ? '지금' : 'Now') : `${dt.getUTCMonth() + 1}/${dt.getUTCDate()} ${String(dt.getUTCHours()).padStart(2, '0')}:${String(dt.getUTCMinutes()).padStart(2, '0')}`;
       // [ADD] 표·나침반 시각은 그 포인트의 현지 시각 - 다른 나라에서 볼 때 헷갈리지 않게 표시
       const offH = Math.round((d.nowLocalMs - Date.now()) / 900e3) / 4;
       const tzLabel = `${ko ? '현지 시각' : 'local time'} UTC${offH >= 0 ? '+' : '−'}${Math.abs(offH)}`;

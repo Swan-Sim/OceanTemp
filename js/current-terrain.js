@@ -39,10 +39,38 @@
         solvePanels(W);
         return W;
       }
-      // 조각 하나(세기 1)가 (x,y)에 만드는 흐름 [동, 북]
-      function panelVel(g, x, y) {
+      // [ADD] 섬 윤곽 "패널" 모델: 면적 원 근사 대신 실제 OSM 섬 다각형(CCW = 육지 왼쪽, 법선 바다쪽)으로 경계 패널을 풀어요.
+      //  길쭉한 섬(문섬 등)이나 두 섬 사이 좁은 바다고랑(문섬-새끼섬)에서 실제 가속·우회 방향이 그대로 나와요.
+      function islandPanelModel(polys, la0, lo0) {
+        const kx = 111320 * Math.cos(la0 * Math.PI / 180), ky = 111320, segs = [];
+        const valid = (polys || []).filter(p => Array.isArray(p) && p.length >= 3);
+        const total = valid.reduce((n, p) => n + p.length, 0), budget = 180;
+        valid.forEach(poly => {
+          const pts = poly.map(p => [p[1] * kx, p[0] * ky]);
+          if (pts[0][0] !== pts[pts.length - 1][0] || pts[0][1] !== pts[pts.length - 1][1]) pts.push(pts[0]);
+          let A = 0;
+          for (let i = 0; i < pts.length - 1; i++) A += pts[i][0] * pts[i + 1][1] - pts[i + 1][0] * pts[i][1];
+          if (A < 0) pts.reverse(); // CCW로 통일 → (dy/L, -dx/L)이 항상 섬 바깥(바다쪽)
+          const nv = pts.length - 1, want = Math.max(14, Math.round(budget * nv / Math.max(1, total))), step = Math.max(1, Math.ceil(nv / want));
+          const sub = []; for (let i = 0; i < nv; i += step) sub.push(pts[i]); sub.push(pts[0]);
+          const n0 = segs.length;
+          for (let i = 0; i < sub.length - 1; i++) {
+            const ax = sub[i][0], ay = sub[i][1], bx = sub[i + 1][0], by = sub[i + 1][1], dx = bx - ax, dy = by - ay, L = Math.hypot(dx, dy);
+            if (!(L >= 1)) continue;
+            segs.push({ ax, ay, bx, by, dx, dy, L, tx: dx / L, ty: dy / L, sx: dy / L, sy: -dx / L, first: segs.length === n0, last: false,
+              x0: Math.min(ax, bx), x1: Math.max(ax, bx), y0: Math.min(ay, by), y1: Math.max(ay, by) });
+          }
+          if (segs.length > n0) segs[segs.length - 1].last = true;
+        });
+        const IP = { kx, ky, segs, cx: lo0 * kx, cy: la0 * ky, sx: null, sy: null };
+        solvePanels(IP);
+        return IP;
+      }
+      // 조각 하나(세기 1)가 (x,y)에 만드는 흐름 [동, 북]. soft=true는 꼭짓점 바로 옆 계산 튐 방지용(필드 계산 때만)
+      function panelVel(g, x, y, soft) {
         const rx = x - g.ax, ry = y - g.ay, xi = rx * g.tx + ry * g.ty, eta = rx * g.sx + ry * g.sy;
-        const r1 = xi * xi + eta * eta, r2 = (xi - g.L) * (xi - g.L) + eta * eta;
+        const eps2 = soft ? (0.12 * g.L) * (0.12 * g.L) : 0;
+        const r1 = xi * xi + eta * eta + eps2, r2 = (xi - g.L) * (xi - g.L) + eta * eta + eps2;
         if (r1 < 1e-6 || r2 < 1e-6) return [0, 0];
         const u = Math.log(r1 / r2) / (4 * Math.PI), v = (Math.atan2(eta, xi - g.L) - Math.atan2(eta, xi)) / (2 * Math.PI);
         return [u * g.tx + v * g.sx, u * g.ty + v * g.sy];
@@ -51,8 +79,8 @@
       function solvePanels(W) {
         const S = W.segs, n = S.length; if (!n) { W.sx = W.sy = new Float64Array(0); return; }
         const A = Array.from({ length: n }, () => new Float64Array(n + 2));
-        for (let i = 0; i < n; i++) { const gi = S[i], px = gi.ax + gi.dx / 2 + gi.sx * 0.01, py = gi.ay + gi.dy / 2 + gi.sy * 0.01;
-          for (let j = 0; j < n; j++) { const v = panelVel(S[j], px, py); A[i][j] = v[0] * gi.sx + v[1] * gi.sy; }
+        for (let i = 0; i < n; i++) { const gi = S[i], px = gi.ax + gi.dx / 2 + gi.sx * 0.05, py = gi.ay + gi.dy / 2 + gi.sy * 0.05;
+          for (let j = 0; j < n; j++) { const v = panelVel(S[j], px, py, false); A[i][j] = v[0] * gi.sx + v[1] * gi.sy; }
           A[i][n] = -gi.sx; A[i][n + 1] = -gi.sy; }
         for (let c = 0; c < n; c++) { let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
           if (p !== c) { const t = A[p]; A[p] = A[c]; A[c] = t; } const d = A[c][c]; if (Math.abs(d) < 1e-12) continue;
@@ -66,9 +94,16 @@
       //  바다 모델(약 8km 격자)이 이미 큰 해안 모양은 반영하니까, 벽에서 멀어질수록(500m 단위) 줄여서 작은 구조물(방파제·곶) 효과만 더함
       function panelFlow(x, y, ux, uy, W, dWall) {
         let vx = 0, vy = 0; const S = W.segs;
-        for (let j = 0; j < S.length; j++) { const s = ux * W.sx[j] + uy * W.sy[j]; if (!s) continue; const v = panelVel(S[j], x, y); vx += s * v[0]; vy += s * v[1]; }
+        for (let j = 0; j < S.length; j++) { const s = ux * W.sx[j] + uy * W.sy[j]; if (!s) continue; const v = panelVel(S[j], x, y, true); vx += s * v[0]; vy += s * v[1]; }
         const dc = Math.hypot(x - W.cx, y - W.cy), w = Math.max(0, Math.min(1, (3000 - dc) / 1000)) * Math.exp(-(dWall || 0) / 500);
         return [vx * w, vy * w];
+      }
+      // 닫힌 섬 다각형 패널 흐름(흐름 1 m/s 기준): 닫힌 윤곽이라 원거리에서 자연스럽게 1/r²로 감쇠
+      function islandPanelFlow(x, y, ux, uy, IP) {
+        let vx = ux, vy = uy; const S = IP.segs;
+        for (let j = 0; j < S.length; j++) { const s = ux * IP.sx[j] + uy * IP.sy[j]; if (!s) continue; const v = panelVel(S[j], x, y, true); vx += s * v[0]; vy += s * v[1]; }
+        const sp = Math.hypot(vx, vy); if (sp > 2.2) { vx *= 2.2 / sp; vy *= 2.2 / sp; }
+        return [vx, vy];
       }
       // 가장 가까운 벽: 거리, 바다 쪽 방향, 육지 위인지
       function nearWall(x, y, W, R) {
@@ -96,10 +131,44 @@
         let tmin = Infinity;
         for (const g of segs) { const den = ux * g.dy - uy * g.dx; if (Math.abs(den) < 1e-9) continue;
           const qx = g.ax - x, qy = g.ay - y, t = (qx * g.dy - qy * g.dx) / den, s = (qx * uy - qy * ux) / den;
-          if (t > 3 && t < tmin && s >= 0 && s <= 1) tmin = t; }
+          if (t > 2 && t < tmin && s >= 0 && s <= 1) tmin = t; }
         return tmin <= R ? tmin : Infinity;
       }
       const RAY_R = 1500, NR = 16;
+      const clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
+      // [ADD] 3면 오목 지형(섬 뒤 포켓·만·곶 안쪽) 박리 반류(Lid-Driven Cavity Back-Eddy)
+      //  상류(-u)와 하류(+u)가 모두 육지/섬으로 막혀 있고, 측면 한쪽은 육지·반대쪽은 외해로 트여 있을 때만 작동.
+      //  외해 본류가 트인 입구 쪽을 스쳐 지나가며 오목한 포켓 안쪽에 본류 반대+외해쪽 탈출 반류를 만들어요(예: 문섬 만남의광장 동류 시 북서 반류).
+      function cavityEddy(x, y, ux, uy, allSegs) {
+        if (!allSegs || !allSegs.length) return null;
+        const R = 340, near = [];
+        for (let i = 0; i < allSegs.length; i++) {
+          const g = allSegs[i];
+          if (!(x < g.x0 - R || x > g.x1 + R || y < g.y0 - R || y > g.y1 + R)) near.push(g);
+        }
+        if (!near.length) return null;
+        const ang = Math.atan2(ux, uy);
+        let dUp = Infinity, dDn = Infinity;
+        for (const da of [-0.18, 0, 0.18]) {
+          const sx = Math.sin(ang + da), cy = Math.cos(ang + da);
+          const u = rayHit(x, y, -sx, -cy, near, 320); if (u < dUp) dUp = u;
+          const d = rayHit(x, y, sx, cy, near, 180); if (d < dDn) dDn = d;
+        }
+        if (dUp >= 320 || dDn >= 180) return null;
+        const lx = -uy, ly = ux;
+        const dL = rayHit(x, y, lx, ly, near, 300), dR = rayHit(x, y, -lx, -ly, near, 300);
+        const oL = clamp01((dL - 140) / 140), oR = clamp01((dR - 140) / 140);
+        const cL = clamp01((180 - dL) / 100), cR = clamp01((180 - dR) / 100);
+        const asymL = oL * cR, asymR = oR * cL, asym = Math.max(asymL, asymR);
+        if (asym <= 0.02) return null;
+        const w = clamp01((320 - dUp) / 140) * clamp01((180 - dDn) / 90) * asym;
+        if (w <= 0.02) return null;
+        const openNx = asymL >= asymR ? lx : -lx, openNy = asymL >= asymR ? ly : -ly;
+        const cavL = dUp + dDn, kEddy = 0.35 + 0.30 * clamp01((cavL - 30) / 90);
+        const frac = dDn / Math.max(1, cavL), outC = 0.70 + 0.60 * (1 - frac);
+        const ex = -ux + outC * openNx, ey = -uy + outC * openNy, el = Math.hypot(ex, ey) || 1;
+        return { w, vx: kEddy * ex / el, vy: kEddy * ey / el };
+      }
       // 벽 효과: { f: 세기 배율, n: 벽 방향, e: 벽 가까움 정도 } 또는 육지면 null
       function wallEffect(la, lo, to, W) {
         const x = lo * W.kx, y = la * W.ky, nw = nearWall(x, y, W, RAY_R);
@@ -117,18 +186,30 @@
       }
 
       // 그 자리의 흐름(동·북 성분, m/s). 섬·육지 위면 null. U = 바다 모델 흐름 세기, to = 흐르는 방향(북=0)
-      function flowAt(la, lo, U, to, isl, W) {
+      function flowAt(la, lo, U, to, isl, W, IP, allSegs) {
+        for (const m of isl) if (inPoly(la, lo, m)) return null;
         const ux = Math.sin(to * Math.PI / 180), uy = Math.cos(to * Math.PI / 180);
         let vx = U * ux, vy = U * uy;
-        for (const m of isl) {
-          if (inPoly(la, lo, m)) return null;
-          const x = lo * m.kx - m.cx, y = la * m.ky - m.cy, r2 = x * x + y * y, a2 = m.a * m.a;
-          if (r2 > a2 * 36 || r2 < a2 * 0.6) continue; // 멀면 영향 없음 · 섬 모양과 원이 안 맞는 안쪽은 건너뜀
-          const xs = x * ux + y * uy, ys = -x * uy + y * ux, th = Math.atan2(ys, xs);
-          const ur = U * Math.cos(th) * (1 - a2 / r2), ut = -U * Math.sin(th) * (1 + a2 / r2);
-          let fs = ur * Math.cos(th) - ut * Math.sin(th), fn = ur * Math.sin(th) + ut * Math.cos(th);
-          if (xs > m.a * 0.3) { const k = 1 - 0.65 * Math.exp(-Math.max(0, xs - m.a) / (3 * m.a)) * Math.exp(-(ys * ys) / (1.2 * a2)); fs *= k; fn *= k; }
-          vx += (fs * ux - fn * uy) - U * ux; vy += (fs * uy + fn * ux) - U * uy; // 섬마다 생기는 변화만 더함
+        if (IP && IP.segs.length) {
+          const x = lo * IP.kx, y = la * IP.ky;
+          const pf = islandPanelFlow(x, y, ux, uy, IP);
+          vx = U * pf[0]; vy = U * pf[1];
+          // 섬 바로 뒤(상류가 가까운 그늘, 오목 포켓 제외)는 완만하게 감쇠(기존 원기둥 정체점 0.08kn 같은 과도한 0화 방지)
+          const nearI = IP.segs.filter(g => !(x < g.x0 - 160 || x > g.x1 + 160 || y < g.y0 - 160 || y > g.y1 + 160));
+          if (nearI.length) {
+            const dUpI = rayHit(x, y, -ux, -uy, nearI, 150);
+            if (dUpI < 150) { const fI = 0.82 + 0.18 * (dUpI / 150); vx *= fI; vy *= fI; }
+          }
+        } else {
+          for (const m of isl) {
+            const x = lo * m.kx - m.cx, y = la * m.ky - m.cy, r2 = x * x + y * y, a2 = m.a * m.a;
+            if (r2 > a2 * 36 || r2 < a2 * 0.6) continue; // 멀면 영향 없음 · 섬 모양과 원이 안 맞는 안쪽은 건너뜀
+            const xs = x * ux + y * uy, ys = -x * uy + y * ux, th = Math.atan2(ys, xs);
+            const ur = U * Math.cos(th) * (1 - a2 / r2), ut = -U * Math.sin(th) * (1 + a2 / r2);
+            let fs = ur * Math.cos(th) - ut * Math.sin(th), fn = ur * Math.sin(th) + ut * Math.cos(th);
+            if (xs > m.a * 0.3) { const k = 1 - 0.65 * Math.exp(-Math.max(0, xs - m.a) / (3 * m.a)) * Math.exp(-(ys * ys) / (1.2 * a2)); fs *= k; fn *= k; }
+            vx += (fs * ux - fn * uy) - U * ux; vy += (fs * uy + fn * ux) - U * uy; // 섬마다 생기는 변화만 더함
+          }
         }
         if (W && W.segs.length) {
           const we = wallEffect(la, lo, to, W); if (!we) return null;
@@ -137,17 +218,37 @@
           if (we.e > 0.01) { const vn = vx * we.nx + vy * we.ny; if (vn < 0) { vx -= vn * we.nx * we.e; vy -= vn * we.ny * we.e; } } // 남은 벽 뚫는 성분 정리
           vx *= we.f; vy *= we.f;
         }
+        const ref = IP && IP.segs.length ? IP : W;
+        if (ref && allSegs && allSegs.length) {
+          const x = lo * ref.kx, y = la * ref.ky;
+          const ed = cavityEddy(x, y, ux, uy, allSegs);
+          if (ed) {
+            vx = (1 - ed.w) * vx + ed.w * (U * ed.vx);
+            vy = (1 - ed.w) * vy + ed.w * (U * ed.vy);
+            if (IP && IP.segs.length) {
+              const nwI = nearWall(x, y, IP, 30);
+              if (nwI && !nwI.land) {
+                const eI = Math.exp(-nwI.d / 25), vn = vx * nwI.nx + vy * nwI.ny;
+                if (vn < 0) { vx -= vn * nwI.nx * eI; vy -= vn * nwI.ny * eI; }
+              }
+            }
+          }
+        }
         return [vx, vy];
       }
 
       function load(st) {
         const key = keyOf(st);
         if (cache.has(key)) return cache.get(key);
-        const ent = { islands: null, walls: null };
+        const ent = { islands: null, islPanels: null, walls: null, allSegs: null };
         cache.set(key, ent);
         fetch(`/api/spotobs?svc=coast&lat=${st.coords[1].toFixed(2)}&lon=${st.coords[0].toFixed(2)}&v=2`).then(r => r.json()).then(j => {
-          ent.islands = j && j.ok ? (j.islands || []).map(model) : [];
-          ent.walls = wallModel(j && j.ok ? (j.walls || []) : [], +st.coords[1].toFixed(2), +st.coords[0].toFixed(2));
+          const la0 = +st.coords[1].toFixed(2), lo0 = +st.coords[0].toFixed(2);
+          const rawIsl = j && j.ok ? (j.islands || []) : [];
+          ent.islands = rawIsl.map(model);
+          ent.islPanels = islandPanelModel(rawIsl, la0, lo0);
+          ent.walls = wallModel(j && j.ok ? (j.walls || []) : [], la0, lo0);
+          ent.allSegs = (ent.islPanels.segs || []).concat(ent.walls.segs || []);
           if (typeof windDialUpdate === 'function') windDialUpdate();
           if (typeof window.__onCoastLoaded === 'function') window.__onCoastLoaded(st);
         }).catch(() => { cache.delete(key); });
@@ -160,7 +261,8 @@
         const la = st.coords[1], lo = st.coords[0];
         const isl = ent.islands.filter(m => Math.hypot(lo * m.kx - m.cx, la * m.ky - m.cy) < Math.max(5000, m.a * 6));
         const W = ent.walls && ent.walls.segs.length ? ent.walls : null;
-        return isl.length || W ? { isl, W } : null;
+        const IP = ent.islPanels && ent.islPanels.segs.length ? ent.islPanels : null;
+        return isl.length || W ? { isl, W, IP, allSegs: ent.allSegs || [] } : null;
       }
 
       // [ADD] 포인트의 바다 쪽 방향(°, 북=0) - 가장 가까운 해안선(3km 안)의 바다 쪽. 불러오는 중이면 undefined, 해안선이 없으면(호수 등) null
@@ -180,8 +282,8 @@
         window.__curTerrain = null;
         if (!c || !(c.speed > 0)) return c;
         const T = terrainFor(st); if (!T) return c;
-        let v = flowAt(st.coords[1], st.coords[0], c.speed, c.to, T.isl, T.W);
-        if (!v) v = flowAt(st.coords[1], st.coords[0], c.speed, c.to, T.isl, null); // 좌표가 해안선 안쪽(육지)에 찍힌 정점은 섬 효과만
+        let v = flowAt(st.coords[1], st.coords[0], c.speed, c.to, T.isl, T.W, T.IP, T.allSegs);
+        if (!v) v = flowAt(st.coords[1], st.coords[0], c.speed, c.to, T.isl, null, T.IP, T.IP ? T.IP.segs : null); // 좌표가 해안선 안쪽(육지)에 찍힌 정점은 섬 효과만
         if (!v) return c; // 좌표가 섬 위로 찍힌 정점은 그대로
         const sp = Math.hypot(v[0], v[1]), k = sp / c.speed;
         if (Math.abs(k - 1) < 0.05 && Math.abs(((Math.atan2(v[0], v[1]) * 180 / Math.PI - c.to + 540) % 360) - 180) < 5) return c;
@@ -197,7 +299,7 @@
         fieldLayer.clearLayers();
         const T = st && cs && cs.speed > 0 && typeof isDetailMode !== 'undefined' && isDetailMode && map.getZoom() >= 13 ? terrainFor(st) : null;
         if (!T) { if (map.hasLayer(fieldLayer)) map.removeLayer(fieldLayer); return; }
-        const isl = T.isl, W = T.W;
+        const isl = T.isl, W = T.W, IP = T.IP, allSegs = T.allSegs;
         if (!map.getPane('curFieldPane')) { const pn = map.createPane('curFieldPane'); pn.style.zIndex = 450; pn.style.pointerEvents = 'none'; }
         const sz = map.getSize(), step = 46, U = cs.speed; // [CHANGE] 간격 34 → 46px(덜 빽빽하게)
         // [ADD] 곶 뒤 역류(back-eddy) 구역: 본류를 거꾸로(세기 k배) 그려요. 고른 정점이 역류 구역 안이면 그 값이 이미 역류라 본류는 그 반대로 잡아요
@@ -213,7 +315,7 @@
           // 반투명: 섬·해안 가까이 0.5 → 바깥 0.2로 흐려짐
           const op = Math.max(0.5 - 0.3 * Math.max(0, Math.min(1, (near - 1.2) / 2)), 0.5 - 0.3 * Math.max(0, Math.min(1, (dW - 150) / 750)));
           if (!(pU > 0.005)) continue;
-          const v = flowAt(ll.lat, ll.lng, pU, pTo, isl, W); if (!v) continue;
+          const v = flowAt(ll.lat, ll.lng, pU, pTo, isl, W, IP, allSegs); if (!v) continue;
           const k = Math.hypot(v[0], v[1]) / mU, len = 6 + 20 * Math.min(2, k), ang = Math.atan2(v[0], v[1]);
           const col = k >= 1.4 ? '#fb923c' : k <= 0.5 ? '#94a3b8' : '#a3e635';
           const x2 = px + Math.sin(ang) * len, y2 = py - Math.cos(ang) * len, hx = Math.sin(ang), hy = -Math.cos(ang);

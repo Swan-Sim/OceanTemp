@@ -5,16 +5,23 @@
 //  모델 배경 흐름은 해협 안에서 bgW 가중치로 줄여 더해요(관찰: 만조 때 거의 멈춤 → 모델의 고정 SSE 0.7노트는 과대). 화면엔 "해협 조류 보정 추정"으로 표시.
 (function () {
   const STRAITS = [
-    { // 타뇽 해협(세부 서해안 ↔ 네그로스 동해안) - 해협 안 모든 포인트에 적용
+    { // 타뇽 해협(세부 서해안 ↔ 네그로스 동해안) - 세부 능선 서쪽 해협 안 포인트에만 적용(보홀해·세부해협 제외)
       id: 'tanon', name: { ko: '타뇽 해협', en: 'Tañon Strait' },
-      box: [9.40, 10.95, 123.15, 123.85], // [위도 최소, 위도 최대, 경도 최소, 경도 최대]
+      box: [9.40, 11.00, 123.10, 123.88], // 빠른 1차 범위 검사
+      poly: [ // 세부 섬 능선 서쪽 ~ 네그로스 동해안 폴리곤([위도, 경도]) — 팡라오·발리카삭·카빌라오·오슬롭·수밀론 제외
+        [9.40, 123.24], [9.42, 123.345], [9.60, 123.38], [9.93, 123.43],
+        [10.15, 123.56], [10.40, 123.73], [10.75, 123.88], [11.00, 123.86],
+        [11.00, 123.50], [10.50, 123.35], [10.00, 123.18], [9.60, 123.10]
+      ],
       axis: 337,   // 밀물(조위 오르는 중) 때 "흘러가는" 방향(도). 관찰: 배경 SSE와 정반대로 상쇄 → NNW
       k: 1.5,      // 조위 변화율 1 m/h 당 조류 m/s. 관찰 교정(10/10 07:40 수심 5m 보정값 1.1노트 → 실제 약 1.6노트)로 1.0에서 올림
-      lagH: -1.0,  // 조위 변화율 → 조류 지연(시간). 0이면 만조에 정확히 멈춤. 관찰(10/12 11:00 이미 약하게 남, 화면은 -0.5h로 11:40에야 남) → 조류가 조위보다 약 1시간 앞서 바뀜
-      // [ADD] 포인트별 예외(곶 뒤 역류 등). 같은 해협 안이라도 지형 때문에 반대로 흐르는 곳
+      lagH: -0.7,  // 조위 변화율 → 조류 지연(시간). 0이면 만조에 정확히 멈춤. 타뇽 해협은 남-북 수압경도가 먼저 바뀌고 연안 10~25m 리프 선반의 바닥 마찰로 40~50분 선행 전류 발생(10/12 11:00 약한 남류·10/10 07:40 ~1.6kn 북류 실측 + 2D 경계층 계산 일치)
+      // [ADD] 포인트별 예외(곶 뒤 역류 · 외해 심수역 섬 등)
       spots: {
+        296: { lagH: 0, note: 'Pescador Island: 해안 3.5km 외해 심수역(300~400m) 섬 — 연안 얕은 선반의 선행 전류 대신 본류 위상' },
+        298: { lagH: 0, note: 'Skull Cave(Pescador): 외해 심수역 섬 — 연안 선행 전류 제외' },
         308: { axis: 157, k: 0.75, note: 'Panagsama Beach: 곶 북쪽 그늘의 역류(back-eddy) - ClubHari(295)와 항상 반대, 세기는 본류의 절반쯤',
-          eddy: { lat: 9.9465, lon: 123.3645, r: 300, blend: 100, k: 0.75 } } // 지도 화살표용 역류 구역(중심·반지름 m·가장자리 섞임 폭 m·세기 비율)
+          eddy: { lat: 9.9465, lon: 123.3645, r: 300, blend: 100, k: 0.5 } } // 지도 화살표용 역류 구역(중심·반지름 m·가장자리 섞임 폭 m·세기 비율 0.75/1.5=0.5)
       },
       bgW: 0.25    // 모델 배경 흐름(바람 성분 제외) 가중치. 관찰(만조 때 거의 0)과 모델(0.7노트 SSE 고정)이 안 맞아 해협 안에선 1/4로. 바람이 끄는 성분은 줄이지 않고 그대로
     }
@@ -30,15 +37,23 @@
   function spotCfg(st, all) {
     const c = st && st.no && all && all[st.no]; if (!c || c.floodTo == null) return null;
     const kn = 0.514444;
-    return { id: 'spot' + st.no, name: { ko: '포인트 보정', en: 'spot fix' }, axis: c.floodTo, ebbAxis: c.ebbTo, k: (c.floodKn || 0) * kn / REF_RATE, kEbb: (c.ebbKn || 0) * kn / REF_RATE, lagH: c.lagH == null ? -1.0 : c.lagH, bgW: c.bgW == null ? 0.25 : c.bgW, spot: true };
+    return { id: 'spot' + st.no, name: { ko: '포인트 보정', en: 'spot fix' }, axis: c.floodTo, ebbAxis: c.ebbTo, k: (c.floodKn || 0) * kn / REF_RATE, kEbb: (c.ebbKn || 0) * kn / REF_RATE, lagH: c.lagH == null ? 0.5 : c.lagH, bgW: c.bgW == null ? 0.25 : c.bgW, spot: true };
   }
   window.curfixGet = (no) => (fix && fix[no]) || null;
   window.curfixReload = async function () { await loadFix(true); const st = typeof selectedStation !== 'undefined' ? selectedStation : null; const d = st && st._hourlyCache;
     if (d && d._rawCurrent) { d.current = d._rawCurrent.map(c => Object.assign({}, c)); d._strait = null; await window.straitTideApply(st, d); try { if (typeof windDialUpdate === 'function') windDialUpdate(); } catch (_) {} } };
+  function inPoly(lat, lon, P) {
+    let c = false;
+    for (let i = 0, j = P.length - 1; i < P.length; j = i++) {
+      const a = P[i], b = P[j];
+      if (((a[0] > lat) !== (b[0] > lat)) && (lon < (b[1] - a[1]) * (lat - a[0]) / (b[0] - a[0]) + a[1])) c = !c;
+    }
+    return c;
+  }
   function straitOf(st) {
     if (!st || !st.coords) return null;
     const lon = st.coords[0], lat = st.coords[1];
-    const s = STRAITS.find(s => lat >= s.box[0] && lat <= s.box[1] && lon >= s.box[2] && lon <= s.box[3]) || null;
+    const s = STRAITS.find(s => lat >= s.box[0] && lat <= s.box[1] && lon >= s.box[2] && lon <= s.box[3] && (!s.poly || inPoly(lat, lon, s.poly))) || null;
     if (s && s.spots && st.no && s.spots[st.no]) return Object.assign({}, s, s.spots[st.no], { id: s.id + ':' + st.no, spots: undefined }); // 포인트 예외 덮어쓰기
     return s;
   }
